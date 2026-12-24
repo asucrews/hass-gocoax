@@ -134,7 +134,7 @@ python -m pip install aiohttp pytest pytest-asyncio ruff
 python -m pytest tests_client -q
 python -m ruff check custom_components tests_client tools
 # In a separate Linux environment using Python 3.14:
-python -m pip install 'homeassistant==2026.10.4' 'pytest-homeassistant-custom-component==0.13.375'
+python -m pip install -c "https://raw.githubusercontent.com/home-assistant/core/2026.10.4/homeassistant/package_constraints.txt" "homeassistant==2026.10.4" "pytest-homeassistant-custom-component==0.13.375"
 python -m pytest tests -q
 ```
 
