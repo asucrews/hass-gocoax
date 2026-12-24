@@ -164,12 +164,16 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle reconfigure when the adapter moves to a new address."""
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
+        # First show uses the stored values; a re-show after an error keeps
+        # what the user just typed (never the password, typed or stored).
+        host = entry.data[CONF_HOST]
+        username = entry.data.get(CONF_USERNAME, DEFAULT_USERNAME)
 
         if user_input is not None:
-            self._host = user_input[CONF_HOST]
-            self._username = user_input.get(CONF_USERNAME) or entry.data.get(
-                CONF_USERNAME, DEFAULT_USERNAME
-            )
+            host = user_input[CONF_HOST]
+            username = user_input.get(CONF_USERNAME) or username
+            self._host = host
+            self._username = username
             new_password = user_input.get(CONF_PASSWORD)
             # Blank password keeps the stored one; it is never written back.
             self._password = (
@@ -220,8 +224,8 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
                     }
                 ),
                 {
-                    CONF_HOST: entry.data[CONF_HOST],
-                    CONF_USERNAME: entry.data.get(CONF_USERNAME, DEFAULT_USERNAME),
+                    CONF_HOST: host,
+                    CONF_USERNAME: username,
                 },
             ),
             errors=errors,

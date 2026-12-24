@@ -808,3 +808,64 @@ async def test_user_step_reregister_new_host_reloads_once(
     assert result["reason"] == "already_configured"
     assert entry.data[CONF_HOST] == new_host
     assert mock_reload.await_count == 1
+
+
+async def test_reconfigure_error_keeps_typed_values(
+    hass: HomeAssistant,
+    mock_gocoax_client,
+    mock_coordinator_client,  # noqa: ARG001
+) -> None:
+    """After an error the form keeps the typed host and username, never a password."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    before = dict(entry.data)
+    mock_gocoax_client.get_mac_address.side_effect = GoCoaxConnectionError(
+        "Connection failed"
+    )
+
+    result = await _start_reconfigure(hass, entry)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_HOST: RECONFIG_NEW_HOST,
+            CONF_USERNAME: "typed-admin",
+            CONF_PASSWORD: "",
+        },
+    )
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+    suggested = {
+        marker.schema: (marker.description or {}).get("suggested_value")
+        for marker in result["data_schema"].schema
+    }
+    assert suggested[CONF_HOST] == RECONFIG_NEW_HOST
+    assert suggested[CONF_USERNAME] == "typed-admin"
+    assert CONF_PASSWORD not in suggested or suggested[CONF_PASSWORD] is None
+    assert dict(entry.data) == before
+
+    # The same form then succeeds against a working host with one reload.
+    mock_gocoax_client.get_mac_address.side_effect = None
+    mock_gocoax_client.get_mac_address.return_value = RECONFIG_MAC
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                CONF_HOST: RECONFIG_NEW_HOST,
+                CONF_USERNAME: "typed-admin",
+                CONF_PASSWORD: "",
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_HOST] == RECONFIG_NEW_HOST
+    assert entry.data[CONF_USERNAME] == "typed-admin"
+    assert mock_reload.await_count == 1
