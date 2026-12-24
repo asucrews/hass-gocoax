@@ -35,9 +35,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoCoaxConfigEntry) -> bo
     # store coordinator in runtime data
     entry.runtime_data = coordinator
 
-    # register update listener for options changes
-    entry.async_on_unload(entry.add_update_listener(async_options_update_listener))
-
     # forward to platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -57,13 +54,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: GoCoaxConfigEntry) -> b
         LOG.info("goCoax integration unloaded for %s", host)
 
     return unload_ok
-
-
-async def async_options_update_listener(
-    hass: HomeAssistant, entry: GoCoaxConfigEntry
-) -> None:
-    """Handle options update."""
-    LOG.debug(
-        "Options updated for goCoax %s, reloading", entry.data[CONF_HOST]
-    )
-    await hass.config_entries.async_reload(entry.entry_id)

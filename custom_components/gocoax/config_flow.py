@@ -11,7 +11,7 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
@@ -59,9 +59,9 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> GoCoaxOptionsFlow:
+    def async_get_options_flow(_config_entry: ConfigEntry) -> GoCoaxOptionsFlow:
         """Get the options flow for this handler."""
-        return GoCoaxOptionsFlow(config_entry)
+        return GoCoaxOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -197,12 +197,8 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             await session.close()
 
 
-class GoCoaxOptionsFlow(OptionsFlow):
+class GoCoaxOptionsFlow(OptionsFlowWithReload):
     """Handle options flow for goCoax."""
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize options flow."""
-        self._config_entry = config_entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -211,7 +207,7 @@ class GoCoaxOptionsFlow(OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        current_interval = self._config_entry.options.get(
+        current_interval = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
 

@@ -173,3 +173,84 @@ async def test_options_flow(
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert result["data"] == {"scan_interval": 60}
+
+
+# Documentation-range addresses for the reload tests below (no real network data).
+OPT_HOST = "192.0.2.10"
+OPT_MAC = "02:00:00:00:00:01"
+
+
+def _options_entry(options: dict) -> MockConfigEntry:
+    """Build a set-up-ready entry with the given options."""
+    return MockConfigEntry(
+        version=1,
+        minor_version=1,
+        domain=DOMAIN,
+        title=f"goCoax ({OPT_HOST})",
+        data={
+            CONF_HOST: OPT_HOST,
+            CONF_USERNAME: MOCK_USERNAME,
+            CONF_PASSWORD: MOCK_PASSWORD,
+        },
+        options=options,
+        source=config_entries.SOURCE_USER,
+        unique_id=OPT_MAC,
+    )
+
+
+async def test_options_flow_changed_option_reloads_once(
+    hass: HomeAssistant,
+) -> None:
+    """A changed option schedules exactly one reload and uses no update listener."""
+    entry = _options_entry({"scan_interval": 30})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.update_listeners == []
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert result["type"] == FlowResultType.FORM
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"scan_interval": 60},
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.options == {"scan_interval": 60}
+    assert mock_reload.await_count == 1
+
+
+async def test_options_flow_unchanged_option_no_reload(
+    hass: HomeAssistant,
+) -> None:
+    """Submitting unchanged options schedules no reload."""
+    entry = _options_entry({"scan_interval": 60})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.update_listeners == []
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert result["type"] == FlowResultType.FORM
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"scan_interval": 60},
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.options == {"scan_interval": 60}
+    assert mock_reload.await_count == 0
