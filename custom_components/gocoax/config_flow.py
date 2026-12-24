@@ -130,21 +130,17 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             if error:
                 errors["base"] = error
             else:
-                # update existing entry
-                entry = self.hass.config_entries.async_get_entry(
-                    self.context["entry_id"]
+                entry = self._get_reauth_entry()
+                await self.async_set_unique_id(self._mac_address)
+                self._abort_if_unique_id_mismatch()
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates={
+                        CONF_USERNAME: self._username,
+                        CONF_PASSWORD: self._password,
+                    },
+                    reason="reauth_successful",
                 )
-                if entry:
-                    self.hass.config_entries.async_update_entry(
-                        entry,
-                        data={
-                            **entry.data,
-                            CONF_USERNAME: self._username,
-                            CONF_PASSWORD: self._password,
-                        },
-                    )
-                    await self.hass.config_entries.async_reload(entry.entry_id)
-                    return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
             step_id="reauth_confirm",

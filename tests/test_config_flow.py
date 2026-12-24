@@ -254,3 +254,160 @@ async def test_options_flow_unchanged_option_no_reload(
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.options == {"scan_interval": 60}
     assert mock_reload.await_count == 0
+
+
+# Documentation-range addresses for the reauth tests below (no real network data).
+REAUTH_HOST = "192.0.2.11"
+REAUTH_MAC = "02:00:00:00:00:03"
+OTHER_MAC = "02:00:00:00:00:09"
+
+
+def _reauth_entry() -> MockConfigEntry:
+    """Build a reauth-ready entry using documentation-range data."""
+    return MockConfigEntry(
+        version=1,
+        minor_version=1,
+        domain=DOMAIN,
+        title=f"goCoax ({REAUTH_HOST})",
+        data={
+            CONF_HOST: REAUTH_HOST,
+            CONF_USERNAME: MOCK_USERNAME,
+            CONF_PASSWORD: MOCK_PASSWORD,
+        },
+        source=config_entries.SOURCE_USER,
+        unique_id=REAUTH_MAC,
+    )
+
+
+async def _start_reauth(hass: HomeAssistant, entry: MockConfigEntry):
+    """Start the reauth flow and return the confirm-form result."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_REAUTH, "entry_id": entry.entry_id},
+        data=dict(entry.data),
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "reauth_confirm"
+    return result
+
+
+async def test_reauth_success_updates_data_and_reloads_once(
+    hass: HomeAssistant,
+    mock_gocoax_client,
+    mock_coordinator_client,  # noqa: ARG001
+) -> None:
+    """Successful reauth updates credentials, reloads exactly once."""
+    mock_gocoax_client.get_mac_address.return_value = REAUTH_MAC
+    entry = _reauth_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.update_listeners == []
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await _start_reauth(hass, entry)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_USERNAME: "new-admin", CONF_PASSWORD: "new-secret"},
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_USERNAME] == "new-admin"
+    assert entry.data[CONF_PASSWORD] == "new-secret"
+    assert entry.data[CONF_HOST] == REAUTH_HOST
+    assert mock_reload.await_count == 1
+
+
+async def test_reauth_different_adapter_aborts_mismatch(
+    hass: HomeAssistant,
+    mock_gocoax_client,
+    mock_coordinator_client,  # noqa: ARG001
+) -> None:
+    """Reauth against another adapter aborts and writes nothing."""
+    mock_gocoax_client.get_mac_address.return_value = OTHER_MAC
+    entry = _reauth_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    before = dict(entry.data)
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await _start_reauth(hass, entry)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_USERNAME: "new-admin", CONF_PASSWORD: "new-secret"},
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "unique_id_mismatch"
+    assert dict(entry.data) == before
+    assert mock_reload.await_count == 0
+
+
+async def test_reauth_invalid_auth_shows_form_error(
+    hass: HomeAssistant,
+    mock_gocoax_client,
+    mock_coordinator_client,  # noqa: ARG001
+) -> None:
+    """Invalid credentials during reauth show a form error and write nothing."""
+    entry = _reauth_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    before = dict(entry.data)
+    mock_gocoax_client.get_mac_address.side_effect = GoCoaxAuthError("Auth failed")
+
+    result = await _start_reauth(hass, entry)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_USERNAME: MOCK_USERNAME, CONF_PASSWORD: "wrong-secret"},
+    )
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert dict(entry.data) == before
+
+
+async def test_reauth_recovers_setup_error_entry(
+    hass: HomeAssistant,
+    mock_gocoax_client,
+    mock_coordinator_client,
+) -> None:
+    """A successful reauth brings a SETUP_ERROR entry back to LOADED."""
+    entry = _reauth_entry()
+    entry.add_to_hass(hass)
+    mock_coordinator_client.get_status.side_effect = GoCoaxAuthError("Auth failed")
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+
+    mock_coordinator_client.get_status.side_effect = None
+    mock_gocoax_client.get_mac_address.return_value = REAUTH_MAC
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await _start_reauth(hass, entry)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_USERNAME: MOCK_USERNAME, CONF_PASSWORD: "fixed-secret"},
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_PASSWORD] == "fixed-secret"
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert mock_reload.await_count == 1
