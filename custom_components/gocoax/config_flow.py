@@ -158,6 +158,75 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders={"host": self._host},
         )
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle reconfigure when the adapter moves to a new address."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            self._host = user_input[CONF_HOST]
+            self._username = user_input.get(CONF_USERNAME) or entry.data.get(
+                CONF_USERNAME, DEFAULT_USERNAME
+            )
+            new_password = user_input.get(CONF_PASSWORD)
+            # Blank password keeps the stored one; it is never written back.
+            self._password = (
+                new_password
+                if new_password
+                else entry.data.get(CONF_PASSWORD, DEFAULT_PASSWORD)
+            )
+
+            error = await self._async_validate_connection()
+            if error:
+                errors["base"] = error
+            else:
+                await self.async_set_unique_id(self._mac_address)
+                self._abort_if_unique_id_mismatch()
+                data_updates: dict[str, Any] = {
+                    CONF_HOST: self._host,
+                    CONF_USERNAME: self._username,
+                }
+                if new_password:
+                    data_updates[CONF_PASSWORD] = new_password
+                if entry.title == f"goCoax ({entry.data[CONF_HOST]})":
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        data_updates=data_updates,
+                        title=f"goCoax ({self._host})",
+                        reload_even_if_entry_is_unchanged=False,
+                    )
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates=data_updates,
+                    reload_even_if_entry_is_unchanged=False,
+                )
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(
+                    {
+                        vol.Required(CONF_HOST): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.TEXT)
+                        ),
+                        vol.Optional(CONF_USERNAME): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.TEXT)
+                        ),
+                        vol.Optional(CONF_PASSWORD): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                        ),
+                    }
+                ),
+                {
+                    CONF_HOST: entry.data[CONF_HOST],
+                    CONF_USERNAME: entry.data.get(CONF_USERNAME, DEFAULT_USERNAME),
+                },
+            ),
+            errors=errors,
+        )
+
     async def _async_validate_connection(self) -> str | None:
         """Validate connection to goCoax adapter."""
         session = async_create_clientsession(

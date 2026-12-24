@@ -22,6 +22,20 @@
           "username": "Username",
           "password": "Password"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure goCoax Adapter",
+        "description": "Update the address or credentials when the adapter moves. The adapter must be the same one; a different adapter aborts the flow.",
+        "data": {
+          "host": "Host",
+          "username": "Username",
+          "password": "Password"
+        },
+        "data_description": {
+          "host": "New IP address or hostname of this goCoax adapter",
+          "username": "Admin username",
+          "password": "Leave blank to keep the stored password"
+        }
       }
     },
     "error": {
