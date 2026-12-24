@@ -22,6 +22,20 @@
           "username": "Username",
           "password": "Password"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure goCoax Adapter",
+        "description": "Update the address or credentials when the adapter moves. The adapter must be the same one; a different adapter aborts the flow.",
+        "data": {
+          "host": "Host",
+          "username": "Username",
+          "password": "Password"
+        },
+        "data_description": {
+          "host": "New IP address or hostname of this goCoax adapter",
+          "username": "Admin username",
+          "password": "Leave blank to keep the stored password"
+        }
       }
     },
     "error": {
@@ -31,7 +45,8 @@
     },
     "abort": {
       "already_configured": "This goCoax adapter is already configured.",
-      "reauth_successful": "Re-authentication was successful."
+      "reauth_successful": "Re-authentication was successful.",
+      "unique_id_mismatch": "This address belongs to a different goCoax adapter. Add it as a new integration instead."
     }
   },
   "options": {

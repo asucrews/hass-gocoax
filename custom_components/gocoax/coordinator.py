@@ -94,7 +94,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
 
         except GoCoaxAuthError as err:
             self._consecutive_errors += 1
-            LOG.error(f"Authentication failed for goCoax at {self._host}")
+            LOG.error("Authentication failed for goCoax at %s", self._host)
             raise ConfigEntryAuthFailed(
                 f"Authentication failed for goCoax adapter at {self._host}"
             ) from err
@@ -102,8 +102,10 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         except GoCoaxTimeoutError as err:
             self._consecutive_errors += 1
             LOG.warning(
-                f"Timeout communicating with goCoax at {self._host} "
-                f"(error {self._consecutive_errors}/{self._max_consecutive_errors})"
+                "Timeout communicating with goCoax at %s (error %s/%s)",
+                self._host,
+                self._consecutive_errors,
+                self._max_consecutive_errors,
             )
             if self._consecutive_errors >= self._max_consecutive_errors:
                 raise UpdateFailed(
@@ -114,8 +116,11 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         except GoCoaxConnectionError as err:
             self._consecutive_errors += 1
             LOG.warning(
-                f"Connection error to goCoax at {self._host}: {err} "
-                f"(error {self._consecutive_errors}/{self._max_consecutive_errors})"
+                "Connection error to goCoax at %s: %s (error %s/%s)",
+                self._host,
+                err,
+                self._consecutive_errors,
+                self._max_consecutive_errors,
             )
             if self._consecutive_errors >= self._max_consecutive_errors:
                 raise UpdateFailed(

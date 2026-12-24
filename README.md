@@ -96,6 +96,12 @@ After initial setup, you can configure:
 
 - **Update Interval**: How often to poll the adapter (10-300 seconds, default: 30)
 
+## Changing the adapter's address
+
+If the adapter moves to a new IP address, go to Settings > Devices & services >
+goCoax > ⋮ > Reconfigure and enter the new address (same adapter only; a
+different adapter aborts the flow). Entity IDs keep their names.
+
 ## Future Enhancements
 
 The following features are planned for future releases:

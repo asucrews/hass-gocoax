@@ -41,6 +41,7 @@ select = [
     "UP",     # pyupgrade
     "ARG",    # flake8-unused-arguments
     "SIM",    # flake8-simplify
+    "G",      # flake8-logging-format
 ]
 ignore = [
     "E501",   # line too long (handled by formatter)

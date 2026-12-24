@@ -4,11 +4,11 @@
   "version": "1.2.1",
   "documentation": "https://github.com/rsnodgrass/hass-gocoax",
   "issue_tracker": "https://github.com/rsnodgrass/hass-gocoax/issues",
-  "requirements": ["aiohttp>=3.9.0"],
+  "requirements": [],
   "dependencies": [],
   "codeowners": ["@rsnodgrass"],
   "config_flow": true,
-  "homeassistant": "2025.2.0",
+  "homeassistant": "2025.8.0",
   "integration_type": "device",
   "iot_class": "local_polling",
   "loggers": ["custom_components.gocoax"]

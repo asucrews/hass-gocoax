@@ -11,7 +11,7 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
@@ -59,9 +59,9 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> GoCoaxOptionsFlow:
+    def async_get_options_flow(_config_entry: ConfigEntry) -> GoCoaxOptionsFlow:
         """Get the options flow for this handler."""
-        return GoCoaxOptionsFlow(config_entry)
+        return GoCoaxOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -130,21 +130,17 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             if error:
                 errors["base"] = error
             else:
-                # update existing entry
-                entry = self.hass.config_entries.async_get_entry(
-                    self.context["entry_id"]
+                entry = self._get_reauth_entry()
+                await self.async_set_unique_id(self._mac_address)
+                self._abort_if_unique_id_mismatch()
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates={
+                        CONF_USERNAME: self._username,
+                        CONF_PASSWORD: self._password,
+                    },
+                    reason="reauth_successful",
                 )
-                if entry:
-                    self.hass.config_entries.async_update_entry(
-                        entry,
-                        data={
-                            **entry.data,
-                            CONF_USERNAME: self._username,
-                            CONF_PASSWORD: self._password,
-                        },
-                    )
-                    await self.hass.config_entries.async_reload(entry.entry_id)
-                    return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
             step_id="reauth_confirm",
@@ -160,6 +156,79 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
             description_placeholders={"host": self._host},
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle reconfigure when the adapter moves to a new address."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        # First show uses the stored values; a re-show after an error keeps
+        # what the user just typed (never the password, typed or stored).
+        host = entry.data[CONF_HOST]
+        username = entry.data.get(CONF_USERNAME, DEFAULT_USERNAME)
+
+        if user_input is not None:
+            host = user_input[CONF_HOST]
+            username = user_input.get(CONF_USERNAME) or username
+            self._host = host
+            self._username = username
+            new_password = user_input.get(CONF_PASSWORD)
+            # Blank password keeps the stored one; it is never written back.
+            self._password = (
+                new_password
+                if new_password
+                else entry.data.get(CONF_PASSWORD, DEFAULT_PASSWORD)
+            )
+
+            error = await self._async_validate_connection()
+            if error:
+                errors["base"] = error
+            else:
+                await self.async_set_unique_id(self._mac_address)
+                self._abort_if_unique_id_mismatch()
+                data_updates: dict[str, Any] = {
+                    CONF_HOST: self._host,
+                    CONF_USERNAME: self._username,
+                }
+                if new_password:
+                    data_updates[CONF_PASSWORD] = new_password
+                if entry.title == f"goCoax ({entry.data[CONF_HOST]})":
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        data_updates=data_updates,
+                        title=f"goCoax ({self._host})",
+                        reload_even_if_entry_is_unchanged=False,
+                    )
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates=data_updates,
+                    reload_even_if_entry_is_unchanged=False,
+                )
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(
+                    {
+                        vol.Required(CONF_HOST): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.TEXT)
+                        ),
+                        vol.Optional(CONF_USERNAME): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.TEXT)
+                        ),
+                        vol.Optional(CONF_PASSWORD): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                        ),
+                    }
+                ),
+                {
+                    CONF_HOST: host,
+                    CONF_USERNAME: username,
+                },
+            ),
+            errors=errors,
         )
 
     async def _async_validate_connection(self) -> str | None:
@@ -197,12 +266,8 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             await session.close()
 
 
-class GoCoaxOptionsFlow(OptionsFlow):
+class GoCoaxOptionsFlow(OptionsFlowWithReload):
     """Handle options flow for goCoax."""
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize options flow."""
-        self._config_entry = config_entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -211,7 +276,7 @@ class GoCoaxOptionsFlow(OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        current_interval = self._config_entry.options.get(
+        current_interval = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
 
