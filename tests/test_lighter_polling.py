@@ -19,6 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.gocoax.const import DOMAIN
@@ -159,6 +160,98 @@ async def test_light_polls_do_not_restart_full_clock_but_client_fulls_do(
     freezer.tick(20 * 60)
     await _poll(coordinator)  # t=55, 30 min after the client full: full
     assert _full_flags(mock_client)[-1] is True
+
+
+async def test_outage_line_pairs_hours_with_requests(
+    hass: HomeAssistant,
+    mock_entry_status,
+    mock_coordinator_client,
+    freezer,
+    caplog,
+) -> None:
+    """A1: after 55 h of steady polling the line says 55 h, not 0 h."""
+    status, entry = mock_entry_status
+    coordinator = _coordinator(hass, entry)
+    mock_client = mock_coordinator_client
+    calls = {"n": 0}
+
+    async def get_status(*args, **kwargs):  # noqa: ARG001
+        calls["n"] += 1
+        if calls["n"] in (12, 14):
+            mock_client.last_error_kind = "refused"
+            raise GoCoaxConnectionError("dead")
+        mock_client.last_poll_full = False
+        return status
+
+    mock_client.get_status = AsyncMock(side_effect=get_status)
+    caplog.set_level(logging.INFO, logger="custom_components.gocoax.coordinator")
+
+    for _ in range(11):
+        freezer.tick(5 * 60 * 60)
+        await _poll(coordinator)
+    mock_client.requests = 6600
+    freezer.tick(60)
+    with pytest.raises(UpdateFailed):
+        await _poll(coordinator)
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "stopped answering" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "after 55.0 h and 6600 requests" in warnings[0].message
+
+    # A second outage after the recovery counts from the recovery.
+    await _poll(coordinator)
+    freezer.tick(5 * 60 * 60)
+    mock_client.requests = 6700
+    with pytest.raises(UpdateFailed):
+        await _poll(coordinator)
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "stopped answering" in record.message
+    ]
+    assert len(warnings) == 2
+    assert "after 5.0 h and 100 requests" in warnings[1].message
+
+
+async def test_follow_resets_evidence_epoch(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """A1: after a follow the hours and requests count from the move."""
+    hosts, _created = host_client_factory
+    hosts[OLD_HOST] = {
+        "mac": MAC_A,
+        "status": _follow_status(mock_adapter_status, MAC_A, OLD_HOST),
+    }
+    entry = _entry(host=OLD_HOST, mac=MAC_A)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data
+
+    freezer.tick(55 * 60 * 60)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    hosts[OLD_HOST] = {"error": GoCoaxConnectionError("dead")}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _follow_status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    await _dhcp_sighting(hass, MAC_A, NEW_HOST)
+    await _wait_for(lambda: coordinator._poll_failures >= 1)  # noqa: SLF001
+    await hass.async_block_till_done()
+    freezer.tick(60)
+    await coordinator.async_refresh()
+    # The nudge failure opened an outage, so the follow success closed it as
+    # a recovery: the epoch starts at the move, with the new client's count
+    # at that moment as the baseline (no answered_since on old code at all).
+    polling = coordinator.polling_diagnostics()
+    assert polling["answered_since"] == dt_util.utcnow().isoformat()
+    assert polling["requests_since_back"] == 0
+    await hass.async_block_till_done()
+    assert entry.data[CONF_HOST] == NEW_HOST
 
 
 async def test_backoff_dead_adapter(

@@ -142,6 +142,11 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         self._last_success: datetime | None = None
         self._outage_since: datetime | None = None
         self._last_error_kind: str | None = None
+        # Evidence epoch (A1): the request count and the hours in the outage
+        # line both run from when the adapter last came back, or polling
+        # started. The two move together, including across a follow, whose
+        # new client counts from zero.
+        self._back_at = self._since
         self._requests_at_back = 0
 
     @property
@@ -246,7 +251,8 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             password=self._password,
             session=self._session,
         )
-        # The new client counts from zero; the evidence baseline moves with it.
+        # The new client counts from zero; the evidence epoch moves with it.
+        self._back_at = dt_util.utcnow()
         self._requests_at_back = 0
         self._host = ip
         self.failure_key = None
@@ -351,7 +357,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         now = dt_util.utcnow()
         if self._outage_since is None and self._last_success is not None:
             self._outage_since = now
-            hours = (now - self._last_success).total_seconds() / 3600
+            hours = (now - self._back_at).total_seconds() / 3600
             requests = self._client.requests - self._requests_at_back
             LOG.warning(
                 "goCoax at %s %s (%s) after %.1f h and %d "
@@ -379,6 +385,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             outage = _format_duration((now - self._outage_since).total_seconds())
             LOG.info("goCoax at %s answers again after %s", self._host, outage)
             self._outage_since = None
+            self._back_at = now
             self._requests_at_back = self._client.requests
 
     def polling_diagnostics(self) -> dict:
@@ -386,6 +393,9 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         interval = self.update_interval
         return {
             "since": self._since.isoformat(),
+            # The start of the current answering streak; pairs with
+            # requests_since_back, unlike last_success (the latest poll).
+            "answered_since": self._back_at.isoformat(),
             "last_success": (
                 self._last_success.isoformat() if self._last_success else None
             ),
