@@ -105,11 +105,14 @@ Each adapter is checked every update interval. Every check reads the
 fast-changing values: link status, network controller role, node ID, MoCA
 version, peer count, packet counters, and the adapter's MAC address. The
 MAC is verified on every poll, so a different adapter answering at the
-same address is never recorded under this entry.
+same address is never recorded under an entry that has this adapter's MAC
+as its unique ID.
 
-Values that rarely change are re-read every 30 minutes instead of every
-check: PHY speeds to and from each peer, peer MoCA versions, frequency
-band, lowest operating frequency, channel count, and encryption state.
+Values that rarely change are re-read at least every 30 minutes instead of
+every check (with an update interval above 30 minutes, every check reads
+everything): PHY speeds to and from each peer, peer MoCA versions,
+frequency band, lowest operating frequency, channel count, and encryption
+state.
 They are also re-read right away when the network itself changes (a node
 joins or leaves, the controller moves, the node ID changes, or the link
 drops). Between full reads the last values are kept, so a speed or peer
@@ -119,16 +122,17 @@ to reduce the load on the adapter's management interface.
 When an adapter stops answering, it is checked again after 60 seconds,
 then at the normal interval, then less and less often (doubling up to
 every 15 minutes, or the interval when that is longer), until it answers
-again. A login rejection or a different adapter answering does not back
-off: those stay at the interval. The log records one line when an adapter
-stops answering and one when it is back, for example:
+again. A rejected login or a different adapter answering also gets that
+first 60-second re-check, then stays at the interval. The log records one
+line when an adapter stops answering and one when it is back, for example:
 
-`goCoax at 192.0.2.10 stopped answering (refused) after 55.0 h and 6600 requests since it last answered after an outage or since start; next check in 60 s`
+`goCoax at 192.0.2.10 stopped answering (refused) after 55.0 h and 3200 requests since it last answered after an outage or since start; next check in 60 s`
 
 The word in brackets says how the last attempt failed: `timeout` (no
 answer at all), `refused` (connection refused), `unreachable` (no route to
 the adapter), `reset` (connection dropped), `http_<status>`, `bad_response`,
-or `auth` (login rejected). The hours and the request count run from when
+or `auth` (login rejected), `wrong_adapter` (another adapter answers at
+the address), or `other`. The hours and the request count run from when
 the adapter last came back, or from when polling started. One entry's
 diagnostics (Download diagnostics on the integration page) carries the
 same counters in a `polling` section.
