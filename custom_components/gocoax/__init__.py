@@ -38,19 +38,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoCoaxConfigEntry) -> bo
             # From None: this replaces the refresh error deliberately.
             if coordinator.failure_key == "wrong_adapter":
                 message = (
-                    f"A different goCoax adapter answers at {host}; "
+                    f"A different goCoax adapter answers at {coordinator.host}; "
                     "not attaching entities"
                 )
             else:
                 message = (
-                    f"Authentication failed for goCoax at {host}; checking "
-                    "whether the adapter moved"
+                    f"Authentication failed for goCoax at {coordinator.host}; "
+                    "checking whether the adapter moved"
                 )
             raise ConfigEntryNotReady(
                 message,
                 translation_domain=DOMAIN,
                 translation_key=coordinator.failure_key,
-                translation_placeholders={"host": host},
+                # The follow may have moved the entry during this setup.
+                translation_placeholders={"host": coordinator.host},
             ) from None
         raise
 

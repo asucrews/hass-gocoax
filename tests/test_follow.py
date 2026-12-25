@@ -1305,5 +1305,8 @@ async def test_follow_at_setup_fetch_wrong_adapter_no_entities(
 
     assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
     assert entry.reason is not None and "different goCoax adapter" in entry.reason
+    # The reason names the address the entry now points at (A4), not the old one.
+    assert NEW_HOST in entry.reason
+    assert OLD_HOST not in entry.reason
     assert dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id) == []
     assert er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id) == []
