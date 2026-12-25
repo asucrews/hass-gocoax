@@ -66,10 +66,10 @@
   },
   "exceptions": {
     "wrong_adapter": {
-      "message": "A different goCoax adapter answers at {host}. The entry keeps its old address and stays unavailable until the right adapter answers there."
+      "message": "A different goCoax adapter answers at {host}. The entry stays unavailable until the right adapter answers there."
     },
     "auth_check_move": {
-      "message": "Authentication failed at {host}. Still checking whether the adapter moved to a new address; new credentials are asked only if it stays unreachable."
+      "message": "Authentication failed at {host}. Still checking whether the adapter moved to a new address; new credentials are asked after 10 minutes of rejected logins."
     }
   },
   "entity": {

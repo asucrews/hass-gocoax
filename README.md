@@ -106,14 +106,18 @@ working for this adapter: the stored address goes unanswered twice in a row,
 a different adapter answers there, or it rejects the login. Once the adapter
 answers at the new address with the same identity, the entry moves over.
 Nothing is written from the announcement alone: until then, the entry keeps
-polling the old address. This only works on the same network segment, or from
-the router's device list when Home Assistant starts.
+polling the old address. This only works on the same network segment, or through a router integration
+in Home Assistant whose device trackers report the adapter's IP and MAC. That
+path runs when those trackers are added: at start or when that integration
+reloads.
 
 A few things to know:
 
 - A device on the local network that pretends to be your adapter while the
-  real one is unreachable would be sent the stored login once as part of that
-  check. Use a password for the adapter that you don't use anywhere else.
+  real one is unreachable would be sent the stored login each time Home
+  Assistant checks that address, which can repeat for up to an hour after an
+  announcement. Use a password for the adapter that you don't use anywhere
+  else.
 - Entries set up with a hostname are left alone. Automatic following only
   applies to entries with an IP address.
 - If the login stops working, the integration first spends up to 10 minutes
