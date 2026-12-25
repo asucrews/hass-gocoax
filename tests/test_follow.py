@@ -956,6 +956,89 @@ async def test_follow_abandoned_when_entry_renamed_to_hostname_during_probe(
     assert "Unexpected error fetching" not in caplog.text
 
 
+async def test_follow_abandoned_when_password_changes_during_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
+) -> None:
+    """A password change mid-probe keeps the new credentials: no write (N1)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    _setup_move_scenario(hosts, entry, mock_adapter_status, NEW_HOST)
+    new_password = "changed-during-probe"
+
+    real_probe = follow_module.async_probe_mac
+
+    async def _probe_then_change_password(hass, host, username, password):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_PASSWORD: new_password}
+        )
+        return await real_probe(hass, host, username, password)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
+
+    with (
+        patch(
+            "custom_components.gocoax.coordinator.async_probe_mac",
+            side_effect=_probe_then_change_password,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
+    ):
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == OLD_HOST
+    assert entry.data[CONF_PASSWORD] == new_password
+    assert mock_reload.await_count == 0
+    assert "Unexpected error fetching" not in caplog.text
+
+
+async def test_follow_abandoned_when_username_changes_during_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
+) -> None:
+    """A username change mid-probe is left alone: no write, no reload (N1)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    _setup_move_scenario(hosts, entry, mock_adapter_status, NEW_HOST)
+
+    real_probe = follow_module.async_probe_mac
+
+    async def _probe_then_change_username(hass, host, username, password):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_USERNAME: "changed-admin"}
+        )
+        return await real_probe(hass, host, username, password)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
+
+    with (
+        patch(
+            "custom_components.gocoax.coordinator.async_probe_mac",
+            side_effect=_probe_then_change_username,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
+    ):
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == OLD_HOST
+    assert entry.data[CONF_USERNAME] == "changed-admin"
+    assert mock_reload.await_count == 0
+    assert "Unexpected error fetching" not in caplog.text
+
+
 async def test_follow_abandoned_before_hold_when_entry_changes_during_probe(
     hass: HomeAssistant, host_client_factory, mock_adapter_status
 ) -> None:
@@ -1429,9 +1512,14 @@ async def test_follow_at_setup_fetch_wrong_adapter_no_entities(
         ),
     }
 
-    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
-    await hass.async_block_till_done()
-    await hass.async_block_till_done()
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
 
     assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
@@ -1439,5 +1527,7 @@ async def test_follow_at_setup_fetch_wrong_adapter_no_entities(
     # The reason names the address the entry now points at (A4), not the old one.
     assert NEW_HOST in entry.reason
     assert OLD_HOST not in entry.reason
+    # The DHCP-step reload ran, but the follow scheduled none of its own (N2).
+    assert mock_reload.await_count == 1
     assert dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id) == []
     assert er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id) == []
