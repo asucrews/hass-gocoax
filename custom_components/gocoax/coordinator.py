@@ -428,11 +428,13 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             raise
         except Exception:
             kind = self._client.last_error_kind
+            if self.failure_key == "wrong_adapter":
+                kind = "wrong_adapter"
+            elif self.failure_key == "auth_check_move":
+                kind = "auth"
+            elif kind is None:
+                kind = "other"
             answered = self.failure_key in ("wrong_adapter", "auth_check_move")
-            if kind is None:
-                kind = (
-                    "wrong_adapter" if self.failure_key == "wrong_adapter" else "other"
-                )
             self._note_poll_failure(kind=kind, answered=answered)
             raise
         self._note_poll_success()

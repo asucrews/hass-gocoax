@@ -414,6 +414,43 @@ async def test_wrong_adapter_fails_in_same_poll_without_state_change(
     assert len(infos) == 1
 
 
+async def test_wrong_adapter_wins_over_skipped_read_kind(
+    hass: HomeAssistant, mock_adapter_status, mock_coordinator_client, caplog
+) -> None:
+    """A2: an optional 404 in the same poll doesn't hide a wrong adapter."""
+    entry = _entry()
+    coordinator = _coordinator(hass, entry)
+    mock_client = mock_coordinator_client
+    mock_client.get_status = AsyncMock(return_value=mock_adapter_status)
+    await coordinator.async_refresh()
+    assert coordinator.data is mock_adapter_status
+    other = dataclasses.replace(mock_adapter_status, mac_address=OTHER_MAC)
+
+    async def get_status(*args, **kwargs):  # noqa: ARG001
+        # A skipped optional read set the kind mid-poll, as _exchange does.
+        mock_client.last_error_kind = "http_404"
+        return other
+
+    mock_client.get_status = AsyncMock(side_effect=get_status)
+    caplog.set_level(logging.INFO, logger="custom_components.gocoax.coordinator")
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    assert coordinator.failure_key == "wrong_adapter"
+    assert coordinator.data is mock_adapter_status
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "is answered by another adapter" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "(wrong_adapter)" in warnings[0].message
+    assert "http_404" not in warnings[0].message
+    entry.runtime_data = coordinator
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["polling"]["last_error_kind"] == "wrong_adapter"
+
+
 async def test_entry_without_unique_id_accepts_fresh_status(
     hass: HomeAssistant, mock_adapter_status, mock_coordinator_client
 ) -> None:

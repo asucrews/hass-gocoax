@@ -207,6 +207,7 @@ async def test_non_utf8_body_skipped_in_optional_but_fails_required():
 
     async def read(operation, data=None):
         if operation == "band":
+            client.last_error_kind = "bad_response"  # as _exchange would set it
             raise GoCoaxParseError("Adapter response is not valid UTF-8")
         return await real_read(operation, data)
 
@@ -215,6 +216,8 @@ async def test_non_utf8_body_skipped_in_optional_but_fails_required():
     status = await client.get_status(full=True)
     assert status.frequency_band is None
     assert status.peer_count == 1
+    # A2: the skipped read leaves no kind behind on a successful poll.
+    assert client.last_error_kind is None
 
     async def read_frames(operation, data=None):
         if operation == "frames":
@@ -245,6 +248,7 @@ async def test_http_status_on_optional_read_still_skips_it():
 
     async def read(operation, data=None):
         if operation == "band":
+            client.last_error_kind = "http_404"  # as _exchange would set it
             raise _HTTPStatusError(404)
         return await real_read(operation, data)
 
@@ -254,6 +258,8 @@ async def test_http_status_on_optional_read_still_skips_it():
     assert status.frequency_band is None
     assert status.encryption_enabled is None
     assert status.peer_count == 1
+    # A2: the skipped read leaves no kind behind on a successful poll.
+    assert client.last_error_kind is None
 
 
 async def _closed_port() -> str:

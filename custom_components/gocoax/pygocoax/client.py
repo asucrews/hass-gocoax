@@ -364,7 +364,7 @@ class GoCoaxClient:
         async with self._lock:
             self.last_error_kind = None
             try:
-                return await self._get_status(full)
+                status = await self._get_status(full)
             except GoCoaxParseError:
                 self.last_error_kind = "bad_response"
                 self._full_cache = None
@@ -372,6 +372,10 @@ class GoCoaxClient:
             except Exception:
                 self._full_cache = None
                 raise
+            # A poll that succeeds leaves no kind behind: a skipped optional
+            # or phy read must not color the next failure's verdict.
+            self.last_error_kind = None
+            return status
 
     async def _get_status(self, full: bool) -> AdapterStatus:
         responses = {"local": await self._read("local")}
