@@ -358,6 +358,29 @@ async def test_counters_add_up_on_a_full_poll(adapter_server):
         assert client.light_polls == 0
 
 
+async def test_three_node_request_counts_match_counters(adapter_server):
+    """Fix 2: on 3 nodes a full poll costs 14 requests, a light poll 3."""
+    host, state = adapter_server
+    fixture = state["fixture"]
+    node2 = list(fixture["net"][1])
+    node2[1] = "0x00030000"
+    fixture["net"][2] = node2
+    fixture["fmr"][2] = list(fixture["fmr"][1])
+    fixture["responses"]["local"][12] = "0x00000007"
+    async with GoCoaxClient(host) as client:
+        status = await client.get_status(full=True)
+        assert status.peer_count == 2
+        assert len(state["requests"]) == 15  # session GET + 8 + 2*3 reads
+        assert client.requests == 15
+        assert client.full_polls == 1
+        status = await client.get_status(full=False)
+        assert status.peer_count == 2
+        assert len(state["requests"]) == 18
+        assert client.requests == 18
+        assert client.light_polls == 1
+        assert client.last_poll_full is False
+
+
 async def test_session_refresh_counter_counts_400_recovery(adapter_server):
     """A 400 refresh costs a page GET plus a retry and counts both."""
     host, state = adapter_server

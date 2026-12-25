@@ -189,7 +189,8 @@ async def test_outage_line_pairs_hours_with_requests(
     for _ in range(11):
         freezer.tick(5 * 60 * 60)
         await _poll(coordinator)
-    mock_client.requests = 6600
+    # About 58 requests an hour on 3 nodes, so about 3200 after 55 h.
+    mock_client.requests = 3200
     freezer.tick(60)
     with pytest.raises(UpdateFailed):
         await _poll(coordinator)
@@ -199,12 +200,12 @@ async def test_outage_line_pairs_hours_with_requests(
         if record.levelno == logging.WARNING and "stopped answering" in record.message
     ]
     assert len(warnings) == 1
-    assert "after 55.0 h and 6600 requests" in warnings[0].message
+    assert "after 55.0 h and 3200 requests" in warnings[0].message
 
     # A second outage after the recovery counts from the recovery.
     await _poll(coordinator)
     freezer.tick(5 * 60 * 60)
-    mock_client.requests = 6700
+    mock_client.requests = 3300
     with pytest.raises(UpdateFailed):
         await _poll(coordinator)
     warnings = [
@@ -250,6 +251,45 @@ async def test_follow_resets_evidence_epoch(
     polling = coordinator.polling_diagnostics()
     assert polling["answered_since"] == dt_util.utcnow().isoformat()
     assert polling["requests_since_back"] == 0
+    await hass.async_block_till_done()
+    assert entry.data[CONF_HOST] == NEW_HOST
+
+
+async def test_follow_without_outage_starts_epoch(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """Fix 1: a follow with no open outage still starts a fresh epoch."""
+    hosts, _created = host_client_factory
+    hosts[OLD_HOST] = {
+        "mac": MAC_A,
+        "status": _follow_status(mock_adapter_status, MAC_A, OLD_HOST),
+    }
+    entry = _entry(host=OLD_HOST, mac=MAC_A)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data
+    for _ in range(11):
+        freezer.tick(5 * 60 * 60)
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+    from custom_components.gocoax.follow import remember_candidate
+
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _follow_status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    remember_candidate(hass, entry, NEW_HOST)
+    freezer.tick(60)
+    # The real verified-follow path: new client, epoch reset, entry write.
+    # No outage is open, so only the follow reset can start the epoch here;
+    # dropping it leaves answered_since at the 55 h old coordinator start.
+    status = await coordinator._async_follow_verified(NEW_HOST)  # noqa: SLF001
+    assert status.mac_address == MAC_A
+    polling = coordinator.polling_diagnostics()
+    assert polling["answered_since"] == dt_util.utcnow().isoformat()
+    assert polling["requests_since_back"] == 1
     await hass.async_block_till_done()
     assert entry.data[CONF_HOST] == NEW_HOST
 

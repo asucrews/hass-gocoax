@@ -37,6 +37,9 @@ async def adapter_server():
         "redirect": False,
         "oversized": False,
         "no_csrf": False,
+        # The served adapter data; tests may grow the topology (add nodes
+        # with matching net/fmr entries and widen the local active mask).
+        "fixture": fixture,
     }
     path_to_key = {path: key for key, (path, _shape) in READ_OPERATIONS.items()}
 
