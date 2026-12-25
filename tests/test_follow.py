@@ -1035,6 +1035,122 @@ async def test_follow_abandoned_when_entry_removed_during_probe(
     assert "Unexpected error fetching" not in caplog.text
 
 
+async def test_holds_outlast_a_minute(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """Dropped candidates stay dropped past a minute; no re-probe (A5)."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    hosts[NEW_HOST] = {
+        "mac": MAC_B,
+        "status": _status(mock_adapter_status, MAC_B, NEW_HOST),
+    }
+    hosts[NEW_HOST_2] = {"auth": True}
+
+    async with _count_polls() as polls:
+        await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await _dhcp_flow(hass, MAC_A, NEW_HOST_2)
+        await hass.async_block_till_done()
+        await _wait_for_polls(polls, 1)
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    created.clear()
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    # Both are gone from the candidates right away, after a single probe each.
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+    assert created.count(NEW_HOST) == 1
+    assert created.count(NEW_HOST_2) == 1
+
+    freezer.tick(61)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert created.count(NEW_HOST) == 1
+    assert created.count(NEW_HOST_2) == 1
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_hostname_reconfigure_keeps_leftover_candidate_grounded(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A hostname entry never follows, even with a remembered candidate (A5)."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+    assert NEW_HOST in get_follow_state(hass, entry.entry_id).candidates
+
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HOST: "gocoax-lan"}
+    )
+    assert entry.data[CONF_HOST] == "gocoax-lan"
+
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    created.clear()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert NEW_HOST not in created
+    assert entry.data[CONF_HOST] == "gocoax-lan"
+
+
+async def test_setup_401_shows_move_check_reason(
+    hass: HomeAssistant, host_client_factory
+) -> None:
+    """A 401 during setup retries with the translated move-check reason (A5)."""
+    hosts, _created = host_client_factory
+    hosts[OLD_HOST] = {"auth": True}
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+    assert entry.reason is not None
+    assert "checking whether the adapter moved" in entry.reason
+    assert entry.error_reason_translation_key == "auth_check_move"
+
+
+async def test_dhcp_sighting_for_disabled_entry_nudges_nothing(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A sighting for a disabled entry remembers and nudges nothing (A5)."""
+    from homeassistant.config_entries import ConfigEntryDisabler
+
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    assert await hass.config_entries.async_set_disabled_by(
+        entry.entry_id, ConfigEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    created.clear()
+
+    with patch.object(
+        GoCoaxCoordinator, "async_request_refresh",
+        wraps=GoCoaxCoordinator.async_request_refresh,
+    ) as mock_refresh:
+        result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+    assert mock_refresh.await_count == 0
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
 async def test_manifest_registers_dhcp() -> None:
     """The manifest opts this domain into DHCP discovery for known devices."""
     manifest = json.loads(
