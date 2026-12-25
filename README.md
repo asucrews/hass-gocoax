@@ -94,7 +94,44 @@ version. SNR and power fields likewise remain unknown without a verified source.
 
 After initial setup, you can configure:
 
-- **Update Interval**: How often to poll the adapter (10-300 seconds, default: 30)
+- **Update Interval**: How often to poll the adapter (60-3600 seconds, default: 300)
+
+Values saved by older versions below 60 seconds keep working but run at
+60 seconds; they are only rewritten when you save the options form.
+
+## Polling
+
+Each adapter is checked every update interval. Every check reads the
+fast-changing values: link status, network controller role, node ID, MoCA
+version, peer count, packet counters, and the adapter's MAC address. The
+MAC is verified on every poll, so a different adapter answering at the
+same address is never recorded under this entry.
+
+Values that rarely change are re-read every 30 minutes instead of every
+check: PHY speeds to and from each peer, peer MoCA versions, frequency
+band, lowest operating frequency, channel count, and encryption state.
+They are also re-read right away when the network itself changes (a node
+joins or leaves, the controller moves, the node ID changes, or the link
+drops). Between full reads the last values are kept, so a speed or peer
+change can take up to 30 minutes to show up. The lighter schedule is meant
+to reduce the load on the adapter's management interface.
+
+When an adapter stops answering, it is checked again after 60 seconds,
+then at the normal interval, then less and less often (doubling up to
+every 15 minutes, or the interval when that is longer), until it answers
+again. A login rejection or a different adapter answering does not back
+off: those stay at the interval. The log records one line when an adapter
+stops answering and one when it is back, for example:
+
+`goCoax at 192.0.2.10 stopped answering (refused) after 55.0 h and 6600 requests since it last answered after an outage or since start; next check in 60 s`
+
+The word in brackets says how the last attempt failed: `timeout` (no
+answer at all), `refused` (connection refused), `unreachable` (no route to
+the adapter), `reset` (connection dropped), `http_<status>`, `bad_response`,
+or `auth` (login rejected). The hours and the request count run from when
+the adapter last came back, or from when polling started. One entry's
+diagnostics (Download diagnostics on the integration page) carries the
+same counters in a `polling` section.
 
 ## Changing the adapter's address
 
@@ -105,6 +142,9 @@ and checks it with the stored login only after the stored address stops
 working for this adapter: the stored address goes unanswered twice in a row,
 a different adapter answers there, or it rejects the login. Once the adapter
 answers at the new address with the same identity, the entry moves over.
+The two checks happen about a minute apart (a check right away when the
+announcement arrives, then a re-check 60 seconds later), so a move is
+usually followed within a minute or two, whatever the update interval.
 Nothing is written from the announcement alone: until then, the entry keeps
 polling the old address. This only works on the same network segment, or through a router integration
 in Home Assistant whose device trackers report the adapter's IP and MAC. That
@@ -120,8 +160,10 @@ A few things to know:
   else.
 - Entries set up with a hostname are left alone. Automatic following only
   applies to entries with an IP address.
-- If the login stops working, the integration first spends up to 10 minutes
+- If the login stops working, the integration first spends 10 minutes
   checking whether the adapter simply moved before asking for a new password.
+  The prompt appears at the first check after those 10 minutes, so at long
+  intervals it can take a while longer to show up.
 - To move an entry yourself, go to Settings > Devices & services >
   goCoax > ⋮ > Reconfigure and enter the new address (same adapter only; a
   different adapter aborts the flow). Entity IDs keep their names.
