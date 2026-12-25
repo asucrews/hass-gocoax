@@ -86,6 +86,14 @@ def followable_host(host: object) -> bool:
     return True
 
 
+# Never valid LAN hosts, but counted as private by ipaddress (N2).
+_NON_LAN_V4 = (
+    ipaddress.ip_network("0.0.0.0/8"),  # "this network"
+    ipaddress.ip_network("192.0.0.0/24"),  # IETF protocol assignments
+    ipaddress.ip_network("198.18.0.0/15"),  # benchmarking
+)
+
+
 def usable_ip(ip: str) -> bool:
     """Return True when an address may receive the stored credentials (D5)."""
     try:
@@ -95,6 +103,8 @@ def usable_ip(ip: str) -> bool:
     if not isinstance(addr, ipaddress.IPv4Address):
         return False
     if not addr.is_private:
+        return False
+    if any(addr in net for net in _NON_LAN_V4):
         return False
     return not (
         addr.is_loopback
@@ -121,9 +131,13 @@ def remember_candidate(
     """Remember an address as a candidate for an entry (D3).
 
     The stored host is never a candidate, and at most MAX_CANDIDATES are
-    kept, newest first. Remembering alone writes nothing (D1).
+    kept, newest first. Addresses that fail usable_ip are refused here too,
+    as a second guard behind async_step_dhcp. Remembering alone writes
+    nothing (D1).
     """
     if ip == entry.data.get("host"):
+        return
+    if not usable_ip(ip):
         return
     moment = now or dt_util.utcnow()
     state = get_follow_state(hass, entry.entry_id)
