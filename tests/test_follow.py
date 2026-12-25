@@ -1073,6 +1073,21 @@ async def test_holds_outlast_a_minute(
     assert created.count(NEW_HOST_2) == 1
     assert entry.data[CONF_HOST] == OLD_HOST
 
+    # A fresh sighting re-remembers them, but the 10-minute hold still
+    # keeps credentials away past the minute mark.
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await _dhcp_flow(hass, MAC_A, NEW_HOST_2)
+    await hass.async_block_till_done()
+    assert get_follow_state(hass, entry.entry_id).candidates != {}
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert created.count(NEW_HOST) == 1
+    assert created.count(NEW_HOST_2) == 1
+    assert entry.data[CONF_HOST] == OLD_HOST
+
 
 async def test_hostname_reconfigure_keeps_leftover_candidate_grounded(
     hass: HomeAssistant, host_client_factory, mock_adapter_status
