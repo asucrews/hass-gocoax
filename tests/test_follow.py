@@ -265,6 +265,66 @@ async def test_dhcp_second_sighting_remembered_while_first_open(
     assert entry.data[CONF_HOST] == NEW_HOST_2
 
 
+async def test_dhcp_flow_does_not_wait_for_nudge(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """The flow returns while its poll nudge is still running (A3)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _blocked_refresh(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    with patch.object(
+        GoCoaxCoordinator, "async_request_refresh", side_effect=_blocked_refresh
+    ):
+        result = await asyncio.wait_for(_dhcp_flow(hass, MAC_A, NEW_HOST), 5)
+        assert entered.is_set()
+        assert not finished.is_set()
+        assert result["type"] == FlowResultType.ABORT
+        assert NEW_HOST in get_follow_state(hass, entry.entry_id).candidates
+        release.set()
+        await hass.async_block_till_done()
+
+    assert finished.is_set()
+
+
+async def test_dhcp_nudge_cancelled_on_unload(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
+) -> None:
+    """Unloading the entry cleans up a still-running poll nudge (A3)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _blocked_refresh(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    with patch.object(
+        GoCoaxCoordinator, "async_request_refresh", side_effect=_blocked_refresh
+    ):
+        result = await asyncio.wait_for(_dhcp_flow(hass, MAC_A, NEW_HOST), 5)
+        assert result["type"] == FlowResultType.ABORT
+        await entered.wait()
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        release.set()
+        await hass.async_block_till_done()
+
+    assert not finished.is_set()
+    assert "Unexpected error fetching" not in caplog.text
+
+
 async def test_dhcp_sighting_during_open_reauth_is_followed(
     hass: HomeAssistant, host_client_factory, mock_adapter_status
 ) -> None:
