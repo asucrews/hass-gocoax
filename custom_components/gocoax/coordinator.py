@@ -17,11 +17,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_SCAN_INTERVAL,
     DEFAULT_PASSWORD,
-    DEFAULT_SCAN_INTERVAL,
     DEFAULT_USERNAME,
     DOMAIN,
+    effective_interval,
 )
 from .follow import (
     HOLD_DEAD,
@@ -63,7 +62,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         self._entry = entry
 
         # get scan interval from options or use default
-        scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        scan_interval = effective_interval(entry.options)
 
         super().__init__(
             hass,

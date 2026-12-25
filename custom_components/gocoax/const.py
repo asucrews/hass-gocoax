@@ -1,6 +1,8 @@
 """Constants for the goCoax MoCA integration."""
 
-from typing import Final
+from collections.abc import Mapping
+from datetime import timedelta
+from typing import Any, Final
 
 DOMAIN: Final = "gocoax"
 
@@ -13,10 +15,30 @@ CONF_SCAN_INTERVAL: Final = "scan_interval"
 # defaults
 DEFAULT_USERNAME: Final = "admin"
 DEFAULT_PASSWORD: Final = "gocoax"
-DEFAULT_SCAN_INTERVAL: Final = 30  # seconds
+DEFAULT_SCAN_INTERVAL: Final = 300  # seconds
 DEFAULT_TIMEOUT: Final = 15  # seconds
-MIN_SCAN_INTERVAL: Final = 10
-MAX_SCAN_INTERVAL: Final = 300
+MIN_SCAN_INTERVAL: Final = 60
+MAX_SCAN_INTERVAL: Final = 3600
+
+# polling: slow values refresh every 30 min; a dead adapter is rechecked
+# after 60 s first, then backed off up to 15 min (or the interval).
+FULL_READ_INTERVAL: Final = timedelta(minutes=30)
+BACKOFF_CAP: Final = timedelta(minutes=15)
+RECHECK_DELAY: Final = timedelta(seconds=60)
+
+
+def effective_interval(options: Mapping[str, Any]) -> int:
+    """Return the poll interval in seconds for the given entry options.
+
+    Values stored by older versions below the 60 s minimum run at 60 s;
+    the stored number stays until the user saves the options form.
+    """
+    try:
+        value = int(float(options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)))
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_SCAN_INTERVAL
+    return max(MIN_SCAN_INTERVAL, min(MAX_SCAN_INTERVAL, value))
+
 
 # manufacturers
 MANUFACTURER_GOCOAX: Final = "goCoax"
