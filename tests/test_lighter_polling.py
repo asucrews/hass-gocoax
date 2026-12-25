@@ -414,6 +414,53 @@ async def test_wrong_adapter_fails_in_same_poll_without_state_change(
     assert len(infos) == 1
 
 
+async def test_three_wrong_adapter_polls_stay_at_interval(
+    hass: HomeAssistant, mock_adapter_status, mock_coordinator_client
+) -> None:
+    """A3: answered-but-wrong failures never double the delay."""
+    entry = _entry()
+    coordinator = _coordinator(hass, entry)
+    mock_client = mock_coordinator_client
+    other = dataclasses.replace(mock_adapter_status, mac_address=OTHER_MAC)
+    mock_client.get_status = AsyncMock(return_value=other)
+    for expected in (60, 300, 300):
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success is False
+        assert coordinator.failure_key == "wrong_adapter"
+        assert coordinator.update_interval == timedelta(seconds=expected)
+
+
+async def test_consecutive_errors_reset_after_follow(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A4: a successful follow clears the consecutive-error count."""
+    hosts, _created = host_client_factory
+    hosts[OLD_HOST] = {
+        "mac": MAC_A,
+        "status": _follow_status(mock_adapter_status, MAC_A, OLD_HOST),
+    }
+    entry = _entry(host=OLD_HOST, mac=MAC_A)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data
+
+    hosts[OLD_HOST] = {"error": GoCoaxConnectionError("dead")}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _follow_status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    await _dhcp_sighting(hass, MAC_A, NEW_HOST)
+    # The nudge fails the stored host once; the next refresh follows.
+    await _wait_for(lambda: coordinator._poll_failures >= 1)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._consecutive_errors == 1  # noqa: SLF001
+    await coordinator.async_refresh()
+    assert coordinator._consecutive_errors == 0  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert entry.data[CONF_HOST] == NEW_HOST
+
+
 async def test_wrong_adapter_wins_over_skipped_read_kind(
     hass: HomeAssistant, mock_adapter_status, mock_coordinator_client, caplog
 ) -> None:

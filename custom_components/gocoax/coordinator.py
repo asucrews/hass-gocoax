@@ -379,6 +379,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         self._last_failed = False
         self._last_success = now
         self._poll_failures = 0
+        self._consecutive_errors = 0
         self._last_error_kind = None
         self.update_interval = timedelta(seconds=self._configured_interval_s)
         if self._outage_since is not None:
