@@ -913,3 +913,46 @@ async def test_reconfigure_error_keeps_typed_values(
     assert entry.data[CONF_HOST] == RECONFIG_NEW_HOST
     assert entry.data[CONF_USERNAME] == "typed-admin"
     assert mock_reload.await_count == 1
+
+
+async def test_reconfigure_error_hides_typed_and_stored_password(
+    hass: HomeAssistant,
+    mock_gocoax_client,
+    mock_coordinator_client,  # noqa: ARG001
+) -> None:
+    """After an error the form carries neither the typed nor stored password."""
+    stored = "stored-secret-pw"
+    typed = "typed-secret-pw"
+    entry = _reconfigure_entry(password=stored)
+    entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    before = dict(entry.data)
+    mock_gocoax_client.get_mac_address.side_effect = GoCoaxConnectionError(
+        "Connection failed"
+    )
+
+    result = await _start_reconfigure(hass, entry)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_HOST: RECONFIG_NEW_HOST,
+            CONF_USERNAME: "typed-admin",
+            CONF_PASSWORD: typed,
+        },
+    )
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+    seen = []
+    for marker in result["data_schema"].schema:
+        if marker.default is not vol.UNDEFINED:
+            default = (
+                marker.default() if callable(marker.default) else marker.default
+            )
+            seen.append(default)
+        seen.append((marker.description or {}).get("suggested_value"))
+    assert typed not in seen
+    assert stored not in seen
+    assert dict(entry.data) == before

@@ -45,6 +45,7 @@
     },
     "abort": {
       "already_configured": "This goCoax adapter is already configured.",
+      "already_in_progress": "A setup or address check for this goCoax adapter is already in progress.",
       "reauth_successful": "Re-authentication was successful.",
       "unique_id_mismatch": "This address belongs to a different goCoax adapter. Add it as a new integration instead."
     }

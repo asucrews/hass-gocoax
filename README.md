@@ -98,9 +98,25 @@ After initial setup, you can configure:
 
 ## Changing the adapter's address
 
-If the adapter moves to a new IP address, go to Settings > Devices & services >
-goCoax > ⋮ > Reconfigure and enter the new address (same adapter only; a
-different adapter aborts the flow). Entity IDs keep their names.
+If your adapter gets a new IP address (for example, after a router restart),
+the integration usually follows it on its own: when Home Assistant hears the
+adapter's address announcement on the local network, it checks that address
+with the stored login and moves the entry over once the adapter answers with
+the same identity. This only works on the same network segment, or from the
+router's device list when Home Assistant starts. The stored login is never
+tried at a newly seen address while the old one still answers, and nothing is
+written from the announcement alone: until the adapter answers at the new
+address, the entry keeps polling the old one.
+
+A few things to know:
+
+- Entries set up with a hostname are left alone. Automatic following only
+  applies to entries with an IP address.
+- If the login stops working, the integration first spends up to 10 minutes
+  checking whether the adapter simply moved before asking for a new password.
+- To move an entry yourself, go to Settings > Devices & services >
+  goCoax > ⋮ > Reconfigure and enter the new address (same adapter only; a
+  different adapter aborts the flow). Entity IDs keep their names.
 
 ## Future Enhancements
 
