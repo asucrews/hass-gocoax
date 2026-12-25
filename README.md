@@ -99,17 +99,21 @@ After initial setup, you can configure:
 ## Changing the adapter's address
 
 If your adapter gets a new IP address (for example, after a router restart),
-the integration usually follows it on its own: when Home Assistant hears the
-adapter's address announcement on the local network, it checks that address
-with the stored login and moves the entry over once the adapter answers with
-the same identity. This only works on the same network segment, or from the
-router's device list when Home Assistant starts. The stored login is never
-tried at a newly seen address while the old one still answers, and nothing is
-written from the announcement alone: until the adapter answers at the new
-address, the entry keeps polling the old one.
+the integration usually follows it on its own. When Home Assistant hears the
+adapter's address announcement on the local network, it notes the new address,
+and checks it with the stored login only after the stored address stops
+working for this adapter: the stored address goes unanswered twice in a row,
+a different adapter answers there, or it rejects the login. Once the adapter
+answers at the new address with the same identity, the entry moves over.
+Nothing is written from the announcement alone: until then, the entry keeps
+polling the old address. This only works on the same network segment, or from
+the router's device list when Home Assistant starts.
 
 A few things to know:
 
+- A device on the local network that pretends to be your adapter while the
+  real one is unreachable would be sent the stored login once as part of that
+  check. Use a password for the adapter that you don't use anywhere else.
 - Entries set up with a hostname are left alone. Automatic following only
   applies to entries with an IP address.
 - If the login stops working, the integration first spends up to 10 minutes
