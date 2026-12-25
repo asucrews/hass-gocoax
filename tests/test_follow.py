@@ -502,13 +502,20 @@ async def test_follow_at_setup_dead_host(
         "mac": MAC_A,
         "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
     }
-    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
-    await hass.async_block_till_done()
-    await hass.async_block_till_done()
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
 
     assert entry.state is config_entries.ConfigEntryState.LOADED
     assert entry.data[CONF_HOST] == NEW_HOST
+    # The DHCP-step reload ran, but the follow scheduled none of its own.
+    assert mock_reload.await_count == 1
     assert entry.title == f"goCoax ({NEW_HOST})"
     assert entry.runtime_data.data.mac_address == MAC_A
     ent_reg = er.async_get(hass)
@@ -614,12 +621,19 @@ async def test_follow_at_setup_from_setup_error(
         "mac": MAC_A,
         "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
     }
-    await _dhcp_flow(hass, MAC_A, NEW_HOST)
-    await hass.async_block_till_done()
-    await hass.async_block_till_done()
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
 
     assert entry.state is config_entries.ConfigEntryState.LOADED
     assert entry.data[CONF_HOST] == NEW_HOST
+    # The DHCP-step reload ran, but the follow scheduled none of its own.
+    assert mock_reload.await_count == 1
 
 
 async def test_dead_candidate_held_then_retried(
