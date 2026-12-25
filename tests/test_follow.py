@@ -736,7 +736,7 @@ async def test_remember_candidate_refuses_unusable_addresses(
 
 
 async def test_follow_fetch_failure_reloads_once(
-    hass: HomeAssistant, host_client_factory, mock_adapter_status
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
 ) -> None:
     """A verified move whose fetch fails still reloads exactly once (N4)."""
     hosts, _created = host_client_factory
@@ -762,6 +762,8 @@ async def test_follow_fetch_failure_reloads_once(
     assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
     assert mock_reload.await_count == 1
     assert _reauth_flows(hass, entry) == []
+    # The failure is normalized, not an "unexpected" traceback-logging error.
+    assert "Unexpected error fetching" not in caplog.text
 
     # No loop: the reloaded setup polls the new host, fails, and schedules
     # nothing new, because the stored host is never its own candidate.
