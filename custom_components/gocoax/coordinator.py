@@ -215,7 +215,18 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 f"Cannot fetch data from goCoax at {ip} after following it there"
             ) from err
         if not self._adapter_identity_ok(status):
+            # The entry already points here, but the device name and
+            # configuration_url would keep the old IP. Reload once when
+            # LOADED, like the fetch-failure path; the retrying setup covers
+            # the rest, so no reload happens during setup.
             self.failure_key = "wrong_adapter"
+            LOG.warning(
+                "A different goCoax adapter answers at %s after following it; "
+                "reloading to settle there",
+                ip,
+            )
+            if entry.state is ConfigEntryState.LOADED:
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
             raise UpdateFailed(f"A different goCoax adapter answers at {ip}")
         note_success(self.hass, entry.entry_id)
         if entry.state is ConfigEntryState.LOADED:

@@ -671,7 +671,7 @@ async def test_success_resets_grace(
     assert state.stored_failures == 0
 
 
-def _setup_move_scenario(hass, hosts, entry, mock_adapter_status, new_host):
+def _setup_move_scenario(hosts, entry, mock_adapter_status, new_host):
     """Serve the entry's adapter at a new address and kill the stored one."""
     hosts[new_host] = {
         "mac": entry.unique_id,
@@ -687,7 +687,7 @@ async def test_follow_abandoned_when_entry_reconfigured_during_probe(
     hosts, _created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
     other_new = "198.51.100.23"
-    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+    _setup_move_scenario(hosts, entry, mock_adapter_status, NEW_HOST)
     hosts[other_new] = {
         "mac": MAC_A,
         "status": _status(mock_adapter_status, MAC_A, other_new),
@@ -731,7 +731,7 @@ async def test_follow_abandoned_when_entry_renamed_to_hostname_during_probe(
     """A hostname change mid-probe is left alone: no write, no reload (A1)."""
     hosts, _created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
-    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+    _setup_move_scenario(hosts, entry, mock_adapter_status, NEW_HOST)
 
     real_probe = follow_module.async_probe_mac
 
@@ -771,7 +771,7 @@ async def test_follow_abandoned_before_hold_when_entry_changes_during_probe(
     """A change mid-probe records no hold or drop for the new config (A1)."""
     hosts, _created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
-    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+    _setup_move_scenario(hosts, entry, mock_adapter_status, NEW_HOST)
     # The candidate serves another adapter: only hold/drop are at stake.
     hosts[NEW_HOST] = {
         "mac": MAC_B,
@@ -809,7 +809,7 @@ async def test_follow_abandoned_when_entry_removed_during_probe(
     """A removal mid-probe writes and schedules nothing, with no traceback (A1)."""
     hosts, _created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
-    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+    _setup_move_scenario(hosts, entry, mock_adapter_status, NEW_HOST)
 
     real_probe = follow_module.async_probe_mac
 
@@ -1055,20 +1055,34 @@ async def test_follow_fetch_wrong_adapter_records_nothing(
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
 
+    coordinator = entry.runtime_data
     with patch.object(
         hass.config_entries,
         "async_reload",
         wraps=hass.config_entries.async_reload,
     ) as mock_reload:
-        await entry.runtime_data.async_refresh()
+        await coordinator.async_refresh()
         await hass.async_block_till_done()
         await hass.async_block_till_done()
 
     # The probe-sanctioned host write happened, but the intruder's data did not.
     assert entry.data[CONF_HOST] == NEW_HOST
-    assert entry.runtime_data.data.mac_address == MAC_A
+    assert coordinator.data.mac_address == MAC_A
     assert (entity_id, intruder_moca) not in seen
-    assert mock_reload.await_count == 0
+    # One reload so the device settles on the new address; the reloaded
+    # setup keeps failing on the mismatch without scheduling another.
+    assert mock_reload.await_count == 1
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    from custom_components.gocoax.coordinator import GoCoaxCoordinator
+
+    follow_up = GoCoaxCoordinator(hass, entry)
+    try:
+        await follow_up.async_refresh()
+    finally:
+        await follow_up.async_shutdown()
+    await hass.async_block_till_done()
+    assert mock_reload.await_count == 1
 
 
 async def test_follow_at_setup_fetch_wrong_adapter_no_entities(
