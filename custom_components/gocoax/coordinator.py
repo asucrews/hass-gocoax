@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from aiohttp import DummyCookieJar
@@ -17,9 +18,12 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    BACKOFF_CAP,
     DEFAULT_PASSWORD,
     DEFAULT_USERNAME,
     DOMAIN,
+    FULL_READ_INTERVAL,
+    RECHECK_DELAY,
     effective_interval,
 )
 from .follow import (
@@ -47,6 +51,34 @@ if TYPE_CHECKING:
     pass
 
 LOG = logging.getLogger(__name__)
+
+# hass.data key for the one poll lock shared by all goCoax entries. Kept
+# out of hass.data[DOMAIN] so nothing walking the per-entry dict trips on it.
+POLL_LOCK_KEY = f"{DOMAIN}_poll_lock"
+
+
+def _backoff_delay(failures: int, answered_wrong: bool, interval_s: int) -> int:
+    """Delay before the next poll after consecutive failures, in seconds.
+
+    The first re-check comes after 60 s; answered failures (a 401 or another
+    adapter at the address) stay at the interval, while unanswered ones
+    double up to 15 min (or the interval when it is longer).
+    """
+    if failures <= 1:
+        return int(RECHECK_DELAY.total_seconds())
+    if failures == 2 or answered_wrong:
+        return interval_s
+    cap = max(int(BACKOFF_CAP.total_seconds()), interval_s)
+    return min(interval_s * 2 ** (failures - 2), cap)
+
+
+def _format_duration(seconds: float) -> str:
+    """Format an outage length for the answers-again log line."""
+    if seconds < 120:
+        return f"{int(seconds)} s"
+    if seconds < 7200:
+        return f"{seconds / 60:.1f} min"
+    return f"{seconds / 3600:.1f} h"
 
 
 class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
@@ -90,6 +122,20 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         # answers at the stored address). Read by async_setup_entry to pick
         # the translated setup error; UpdateFailed text is lost on 2025.8.
         self.failure_key: str | None = None
+        # Poll scheduling and evidence (D2, D5, D7, D8).
+        self._configured_interval_s = scan_interval
+        self._poll_lock: asyncio.Lock = hass.data.setdefault(
+            POLL_LOCK_KEY, asyncio.Lock()
+        )
+        self._first_poll = True
+        self._last_failed = False
+        self._last_full: datetime | None = None
+        self._poll_failures = 0
+        self._since = dt_util.utcnow()
+        self._last_success: datetime | None = None
+        self._outage_since: datetime | None = None
+        self._last_error_kind: str | None = None
+        self._requests_at_back = 0
 
     @property
     def host(self) -> str:
@@ -150,9 +196,8 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                     self._host,
                 )
                 return None
-            if (
-                result.mac is not None
-                and format_mac(result.mac) == format_mac(entry.unique_id)
+            if result.mac is not None and format_mac(result.mac) == format_mac(
+                entry.unique_id
             ):
                 return await self._async_follow_verified(ip)
             if result.auth_failed or result.mac is not None:
@@ -193,11 +238,14 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             password=self._password,
             session=self._session,
         )
+        # The new client counts from zero; the evidence baseline moves with it.
+        self._requests_at_back = 0
         self._host = ip
         self.failure_key = None
         LOG.info("goCoax adapter moved from %s to %s; following it", old_host, ip)
         try:
-            status = await self._client.get_status()
+            # A separate locked call: the poll lock is never held here (D7).
+            status = await self._locked_get_status()
         except Exception as err:
             # The entry already points at the verified address. Reload once
             # so the device settles on the new address instead of keeping
@@ -271,10 +319,110 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 return followed
         raise failure from err
 
+    async def _locked_get_status(self, full: bool = True) -> AdapterStatus:
+        """Run one get_status call holding the shared poll lock (D7)."""
+        async with self._poll_lock:
+            return await self._client.get_status(full=full)
+
+    def _wants_full_poll(self) -> bool:
+        """Whether this poll re-reads the slow registers (D2)."""
+        if self._first_poll or self._last_failed or self._last_full is None:
+            return True
+        return dt_util.utcnow() - self._last_full >= FULL_READ_INTERVAL
+
+    def _note_poll_failure(self, kind: str, answered: bool) -> None:
+        """Back off after a failed poll and log the outage start once (D5, D8)."""
+        self._last_failed = True
+        self._poll_failures += 1
+        self._last_error_kind = kind
+        delay = _backoff_delay(
+            self._poll_failures, answered, self._configured_interval_s
+        )
+        # HA schedules the next poll from this, so it is set before raising.
+        self.update_interval = timedelta(seconds=delay)
+        now = dt_util.utcnow()
+        if self._outage_since is None and self._last_success is not None:
+            self._outage_since = now
+            hours = (now - self._last_success).total_seconds() / 3600
+            requests = self._client.requests - self._requests_at_back
+            LOG.warning(
+                "goCoax at %s stopped answering (%s) after %.1f h and %d "
+                "requests since it last answered after an outage or since "
+                "start; next check in %d s",
+                self._host,
+                kind,
+                hours,
+                requests,
+                delay,
+            )
+
+    def _note_poll_success(self) -> None:
+        """Restore the interval after a good poll and log the recovery (D5, D8)."""
+        now = dt_util.utcnow()
+        if self._client.last_poll_full:
+            self._last_full = now
+        self._last_failed = False
+        self._last_success = now
+        self._poll_failures = 0
+        self._last_error_kind = None
+        self.update_interval = timedelta(seconds=self._configured_interval_s)
+        if self._outage_since is not None:
+            outage = _format_duration((now - self._outage_since).total_seconds())
+            LOG.info("goCoax at %s answers again after %s", self._host, outage)
+            self._outage_since = None
+            self._requests_at_back = self._client.requests
+
+    def polling_diagnostics(self) -> dict:
+        """Polling evidence for diagnostics: no host, no MAC (D8)."""
+        interval = self.update_interval
+        return {
+            "since": self._since.isoformat(),
+            "last_success": (
+                self._last_success.isoformat() if self._last_success else None
+            ),
+            "outage_since": (
+                self._outage_since.isoformat() if self._outage_since else None
+            ),
+            "last_error_kind": self._last_error_kind,
+            "requests_since_back": self._client.requests - self._requests_at_back,
+            "next_poll_s": (
+                int(interval.total_seconds()) if interval is not None else None
+            ),
+            "configured_interval_s": self._configured_interval_s,
+            "requests": self._client.requests,
+            "session_starts": self._client.session_starts,
+            "session_refreshes": self._client.session_refreshes,
+            "full_polls": self._client.full_polls,
+            "light_polls": self._client.light_polls,
+            "keep_alive": self._client.keep_alive,
+        }
+
     async def _async_update_data(self) -> AdapterStatus:
         """Fetch data from goCoax adapter."""
+        full = self._wants_full_poll()
+        self._first_poll = False
+        self.failure_key = None
         try:
-            status = await self._client.get_status()
+            status = await self._async_poll(full)
+        except ConfigEntryAuthFailed:
+            self._note_poll_failure(kind="auth", answered=True)
+            raise
+        except Exception:
+            kind = self._client.last_error_kind
+            answered = self.failure_key in ("wrong_adapter", "auth_check_move")
+            if kind is None:
+                kind = (
+                    "wrong_adapter" if self.failure_key == "wrong_adapter" else "other"
+                )
+            self._note_poll_failure(kind=kind, answered=answered)
+            raise
+        self._note_poll_success()
+        return status
+
+    async def _async_poll(self, full: bool) -> AdapterStatus:
+        """Run one poll; the follow helpers may move the entry and retry."""
+        try:
+            status = await self._locked_get_status(full)
         except GoCoaxAuthError as err:
             self._consecutive_errors += 1
             return await self._async_handle_auth_failure(err)
@@ -291,9 +439,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                     f"Too many consecutive timeouts for goCoax at {self._host}"
                 )
             else:
-                failure = UpdateFailed(
-                    f"Timeout connecting to goCoax at {self._host}"
-                )
+                failure = UpdateFailed(f"Timeout connecting to goCoax at {self._host}")
             return await self._async_handle_transient_failure(err, failure)
         except GoCoaxConnectionError as err:
             self._consecutive_errors += 1
@@ -309,9 +455,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                     f"Too many consecutive errors for goCoax at {self._host}"
                 )
             else:
-                failure = UpdateFailed(
-                    f"Cannot connect to goCoax at {self._host}"
-                )
+                failure = UpdateFailed(f"Cannot connect to goCoax at {self._host}")
             return await self._async_handle_transient_failure(err, failure)
         except GoCoaxParseError as err:
             self._consecutive_errors += 1
@@ -340,9 +484,7 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 "keeping the entry unavailable",
                 self._host,
             )
-            raise UpdateFailed(
-                f"A different goCoax adapter answers at {self._host}"
-            )
+            raise UpdateFailed(f"A different goCoax adapter answers at {self._host}")
         note_success(self.hass, self._entry.entry_id)
         LOG.debug("Updated goCoax monitoring data successfully")
         return status

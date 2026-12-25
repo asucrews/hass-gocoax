@@ -248,10 +248,10 @@ async def test_transport_error_kinds_without_a_server(monkeypatch, make_error, k
 
 async def test_refused_error_kind_against_a_closed_port():
     """W9: nothing listening maps to refused."""
-    client = GoCoaxClient(await _closed_port(), timeout=5)
-    with pytest.raises(GoCoaxConnectionError):
-        await client.get_status()
-    assert client.last_error_kind == "refused"
+    async with GoCoaxClient(await _closed_port(), timeout=5) as client:
+        with pytest.raises(GoCoaxConnectionError):
+            await client.get_status()
+        assert client.last_error_kind == "refused"
 
 
 @pytest.mark.parametrize(

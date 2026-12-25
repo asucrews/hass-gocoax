@@ -45,6 +45,10 @@ async def async_get_config_entry_diagnostics(
             "last_update_success": coordinator.last_update_success,
             "update_interval": str(coordinator.update_interval),
         },
+        # Polling evidence (D8): request and error-kind counters, the current
+        # (possibly backed-off) interval. Never a host or MAC; the redaction
+        # above stays as it is.
+        "polling": coordinator.polling_diagnostics(),
     }
 
     # add adapter data if available
