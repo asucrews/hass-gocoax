@@ -75,11 +75,14 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
 
         The flow never probes and never writes; it hands the candidate to the
         coordinator, which follows it only after this entry's adapter answers
-        there with this entry's MAC (D1). Unchanged addresses and unknown
-        adapters abort without any network request.
+        there with this entry's MAC (D1). Remembering happens before the
+        unique-ID claim, so a sighting lost to an in-progress flow is not
+        forgotten (A3). The poll nudge runs as an entry-tied background task
+        instead of holding the flow open. Unchanged addresses and unknown,
+        disabled or ignored adapters abort without any network request.
         """
         mac = format_mac(discovery_info.macaddress)
-        await self.async_set_unique_id(mac)
+        ip = discovery_info.ip
         for entry in self._async_current_entries(include_ignore=False):
             if (
                 entry.unique_id is None
@@ -88,18 +91,22 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
             ):
                 continue
             stored_host = entry.data.get(CONF_HOST)
-            if (
-                followable_host(stored_host)
-                and usable_ip(discovery_info.ip)
-                and discovery_info.ip != stored_host
+            if not (
+                followable_host(stored_host) and usable_ip(ip) and ip != stored_host
             ):
-                remember_candidate(self.hass, entry, discovery_info.ip)
-                if entry.state is ConfigEntryState.LOADED and isinstance(
-                    entry.runtime_data, GoCoaxCoordinator
-                ):
-                    await entry.runtime_data.async_request_refresh()
-                elif entry.state is ConfigEntryState.SETUP_ERROR:
-                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                continue
+            remember_candidate(self.hass, entry, ip)
+            if entry.state is ConfigEntryState.LOADED and isinstance(
+                entry.runtime_data, GoCoaxCoordinator
+            ):
+                entry.async_create_background_task(
+                    self.hass,
+                    entry.runtime_data.async_request_refresh(),
+                    "gocoax_dhcp_nudge",
+                )
+            elif entry.state is ConfigEntryState.SETUP_ERROR:
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        await self.async_set_unique_id(mac)
         # Without updates: reloads a SETUP_RETRY entry (which is evidently
         # online), aborts when already configured, and writes nothing.
         self._abort_if_unique_id_configured()

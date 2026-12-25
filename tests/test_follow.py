@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 from pathlib import Path
@@ -18,8 +19,11 @@ from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.gocoax import follow as follow_module
+from custom_components.gocoax.config_flow import GoCoaxConfigFlow
 from custom_components.gocoax.const import DOMAIN
+from custom_components.gocoax.coordinator import GoCoaxCoordinator
 from custom_components.gocoax.follow import (
+    candidate_hosts,
     followable_host,
     get_follow_state,
     remember_candidate,
@@ -197,29 +201,16 @@ async def test_dhcp_mac_matches_without_colons(
 async def test_dhcp_second_flow_aborts_in_progress(
     hass: HomeAssistant, host_client_factory, mock_adapter_status
 ) -> None:
-    """A second flow for the same MAC aborts while the first is open."""
-    from custom_components.gocoax.coordinator import GoCoaxCoordinator
-
+    """A second flow for the same MAC aborts while the first is open (A3)."""
     hosts, _created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
 
-    release = asyncio.Event()
-
-    async def _blocked_refresh(*_args, **_kwargs):
-        await release.wait()
-
+    gated_set_unique_id, opened, release = _claim_gate()
     with patch.object(
-        GoCoaxCoordinator, "async_request_refresh", side_effect=_blocked_refresh
+        GoCoaxConfigFlow, "async_set_unique_id", gated_set_unique_id
     ):
         first = hass.async_create_task(_dhcp_flow(hass, MAC_A, NEW_HOST))
-        for _ in range(1000):
-            await asyncio.sleep(0.001)
-            if [
-                flow
-                for flow in hass.config_entries.flow.async_progress()
-                if flow.get("handler") == DOMAIN
-            ]:
-                break
+        await opened.wait()
         second = await _dhcp_flow(hass, MAC_A, NEW_HOST)
         assert second["type"] == FlowResultType.ABORT
         assert second["reason"] == "already_in_progress"
@@ -228,7 +219,86 @@ async def test_dhcp_second_flow_aborts_in_progress(
 
     await hass.async_block_till_done()
     assert first_result["type"] == FlowResultType.ABORT
+    assert first_result["reason"] == "already_configured"
     assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_dhcp_second_sighting_remembered_while_first_open(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A second new address is remembered even though its flow aborts (A3)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    gated_set_unique_id, opened, release = _claim_gate()
+    with patch.object(
+        GoCoaxConfigFlow, "async_set_unique_id", gated_set_unique_id
+    ):
+        first = hass.async_create_task(_dhcp_flow(hass, MAC_A, NEW_HOST))
+        await opened.wait()
+        second = await _dhcp_flow(hass, MAC_A, NEW_HOST_2)
+        assert second["type"] == FlowResultType.ABORT
+        assert second["reason"] == "already_in_progress"
+        release.set()
+        first_result = await first
+
+    await hass.async_block_till_done()
+    assert first_result["type"] == FlowResultType.ABORT
+    # Newest first: the lost sighting leads once the stored host fails.
+    assert candidate_hosts(hass, entry) == [NEW_HOST_2, NEW_HOST]
+
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    hosts[NEW_HOST_2] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST_2),
+    }
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST_2
+
+
+async def test_dhcp_sighting_during_open_reauth_is_followed(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A sighting while a reauth flow sits open is still honored (A3)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+
+    reauth = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": config_entries.SOURCE_REAUTH,
+            "entry_id": entry.entry_id,
+        },
+        data=dict(entry.data),
+    )
+    assert reauth["type"] == FlowResultType.FORM
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+    assert NEW_HOST in get_follow_state(hass, entry.entry_id).candidates
+
+    await _wait_for_stored_failures(hass, entry)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.state is config_entries.ConfigEntryState.LOADED
 
 
 async def test_dhcp_hostname_entry_and_unusable_ip_remember_nothing(
@@ -296,6 +366,7 @@ async def test_follow_while_running_after_two_failures(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     with patch.object(
         hass.config_entries,
@@ -325,8 +396,10 @@ async def test_one_failing_poll_probes_nothing(
     hosts, created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
 
-    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
-    await hass.async_block_till_done()
+    async with _count_polls() as polls:
+        result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await hass.async_block_till_done()
+        await _wait_for_polls(polls, 1)
     assert result["type"] == FlowResultType.ABORT
     created.clear()
 
@@ -445,6 +518,7 @@ async def test_follow_at_setup_titles_and_identity(
     }
     await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
+    await _wait_for_stored_failures(hass, entry)
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
     await hass.async_block_till_done()
@@ -495,8 +569,10 @@ async def test_dead_candidate_held_then_retried(
     hosts, created = host_client_factory
     entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
 
-    await _dhcp_flow(hass, MAC_A, DEAD_HOST)
-    await hass.async_block_till_done()
+    async with _count_polls() as polls:
+        await _dhcp_flow(hass, MAC_A, DEAD_HOST)
+        await hass.async_block_till_done()
+        await _wait_for_polls(polls, 1)
     hosts[OLD_HOST] = {"error": _conn_error()}
     created.clear()
 
@@ -532,9 +608,12 @@ async def test_wrong_and_unauthorized_candidates_dropped(
     }
     hosts[NEW_HOST_2] = {"auth": True}
 
-    await _dhcp_flow(hass, MAC_A, NEW_HOST)
-    await _dhcp_flow(hass, MAC_A, NEW_HOST_2)
-    await hass.async_block_till_done()
+    async with _count_polls() as polls:
+        await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await _dhcp_flow(hass, MAC_A, NEW_HOST_2)
+        await hass.async_block_till_done()
+        # One nudge suffices; the second shares the 10 s debounce cooldown.
+        await _wait_for_polls(polls, 1)
     hosts[OLD_HOST] = {"error": _conn_error()}
     created.clear()
 
@@ -680,6 +759,56 @@ def _setup_move_scenario(hosts, entry, mock_adapter_status, new_host):
     hosts[entry.data[CONF_HOST]] = {"error": _conn_error()}
 
 
+async def _wait_for_stored_failures(hass, entry, minimum: int = 1) -> None:
+    """Wait until background nudges have failed (A3 schedules them async)."""
+    for _ in range(500):
+        if get_follow_state(hass, entry.entry_id).stored_failures >= minimum:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("background nudge did not poll in time")
+
+
+@contextlib.asynccontextmanager
+async def _count_polls():
+    """Count coordinator polls while background nudges run (A3)."""
+    counter = {"n": 0}
+    real_update = GoCoaxCoordinator._async_update_data
+
+    async def _counting_update(self):
+        counter["n"] += 1
+        return await real_update(self)
+
+    with patch.object(GoCoaxCoordinator, "_async_update_data", _counting_update):
+        yield counter
+
+
+async def _wait_for_polls(counter: dict, minimum: int) -> None:
+    """Wait until the counted polls have run."""
+    for _ in range(500):
+        if counter["n"] >= minimum:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("background nudge did not poll in time")
+
+
+def _claim_gate():
+    """Hold the first unique-ID claim open to model overlapping sightings (A3)."""
+    real_set_unique_id = GoCoaxConfigFlow.async_set_unique_id
+    opened = asyncio.Event()
+    release = asyncio.Event()
+    claimed: list = []
+
+    async def _gated_set_unique_id(self, unique_id, **kwargs):
+        result = await real_set_unique_id(self, unique_id, **kwargs)
+        if not claimed:
+            claimed.append(unique_id)
+            opened.set()
+            await release.wait()
+        return result
+
+    return _gated_set_unique_id, opened, release
+
+
 async def test_follow_abandoned_when_entry_reconfigured_during_probe(
     hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
 ) -> None:
@@ -704,6 +833,7 @@ async def test_follow_abandoned_when_entry_reconfigured_during_probe(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     with (
         patch(
@@ -744,6 +874,7 @@ async def test_follow_abandoned_when_entry_renamed_to_hostname_during_probe(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     with (
         patch(
@@ -789,6 +920,7 @@ async def test_follow_abandoned_before_hold_when_entry_changes_during_probe(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     with patch(
         "custom_components.gocoax.coordinator.async_probe_mac",
@@ -820,6 +952,7 @@ async def test_follow_abandoned_when_entry_removed_during_probe(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     coordinator = entry.runtime_data
     with (
@@ -920,6 +1053,7 @@ async def test_follow_fetch_failure_reloads_once(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     with patch.object(
         hass.config_entries,
@@ -939,7 +1073,6 @@ async def test_follow_fetch_failure_reloads_once(
 
     # No loop: the reloaded setup polls the new host, fails, and schedules
     # nothing new, because the stored host is never its own candidate.
-    from custom_components.gocoax.coordinator import GoCoaxCoordinator
 
     follow_up = GoCoaxCoordinator(hass, entry)
     try:
@@ -964,6 +1097,7 @@ async def test_follow_fetch_401_no_early_reauth(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     with patch.object(
         hass.config_entries,
@@ -1054,6 +1188,7 @@ async def test_follow_fetch_wrong_adapter_records_nothing(
     result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
+    await _wait_for_stored_failures(hass, entry)
 
     coordinator = entry.runtime_data
     with patch.object(
@@ -1074,7 +1209,6 @@ async def test_follow_fetch_wrong_adapter_records_nothing(
     assert mock_reload.await_count == 1
     assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
 
-    from custom_components.gocoax.coordinator import GoCoaxCoordinator
 
     follow_up = GoCoaxCoordinator(hass, entry)
     try:

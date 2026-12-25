@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 from unittest.mock import patch
@@ -29,6 +30,15 @@ MAC_C = "02:00:00:00:00:0c"
 MOCA_A = "2.5-for-A"
 MOCA_B = "2.5-for-B"
 MOCA_C = "2.5-for-C"
+
+
+async def _wait_for_reloads(mock_reload, count: int) -> None:
+    """Wait until background nudges have scheduled their reloads (A3)."""
+    for _ in range(500):
+        if mock_reload.await_count >= count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("nudge follow did not reload in time")
 
 
 def _entry(host: str, mac: str, password: str = "gocoax") -> MockConfigEntry:
@@ -128,6 +138,7 @@ async def test_swap_two_adapters_running(
     ):
         assert (await _sighting(hass, MAC_A, IP_2))["type"] == FlowResultType.ABORT
         assert (await _sighting(hass, MAC_B, IP_1))["type"] == FlowResultType.ABORT
+        await _wait_for_reloads(mock_reload, 2)
         await hass.async_block_till_done()
         await hass.async_block_till_done()
 
@@ -161,6 +172,7 @@ async def test_swap_different_passwords_no_reauth(
     ) as mock_update:
         assert (await _sighting(hass, MAC_A, IP_2))["type"] == FlowResultType.ABORT
         assert (await _sighting(hass, MAC_B, IP_1))["type"] == FlowResultType.ABORT
+        await _wait_for_both(entry_a, entry_b, IP_2, IP_1)
         await hass.async_block_till_done()
         await hass.async_block_till_done()
 
@@ -174,6 +186,14 @@ async def test_swap_different_passwords_no_reauth(
         if flow["context"].get("source") == config_entries.SOURCE_REAUTH
     ]
     assert reauth == []
+
+
+async def _wait_for_both(entry_a, entry_b, host_a, host_b) -> None:
+    for _ in range(500):
+        if entry_a.data[CONF_HOST] == host_a and entry_b.data[CONF_HOST] == host_b:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("nudge follow did not move the entries in time")
 
 
 async def test_swap_at_setup(
@@ -234,12 +254,19 @@ async def test_three_way_shuffle(
     _serve(hosts, IP_2, MAC_A, MOCA_A, mock_adapter_status)
     _serve(hosts, IP_3, MAC_B, MOCA_B, mock_adapter_status)
 
-    with patch.object(
-        hass.config_entries, "async_update_entry",
-        wraps=hass.config_entries.async_update_entry,
-    ) as mock_update:
+    with (
+        patch.object(
+            hass.config_entries, "async_update_entry",
+            wraps=hass.config_entries.async_update_entry,
+        ) as mock_update,
+        patch.object(
+            hass.config_entries, "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
+    ):
         for mac, ip in ((MAC_A, IP_2), (MAC_B, IP_3), (MAC_C, IP_1)):
             assert (await _sighting(hass, mac, ip))["type"] == FlowResultType.ABORT
+        await _wait_for_reloads(mock_reload, 3)
         await hass.async_block_till_done()
         await hass.async_block_till_done()
 
@@ -248,6 +275,7 @@ async def test_three_way_shuffle(
     assert entries[MAC_C].data[CONF_HOST] == IP_1
     for entry in entries.values():
         assert _writes_for(mock_update, entry) == 1
+    assert mock_reload.await_count == 3
     ent_reg = er.async_get(hass)
     for mac, moca in ((MAC_A, MOCA_A), (MAC_B, MOCA_B), (MAC_C, MOCA_C)):
         entity_id = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}_moca_version")
@@ -293,11 +321,18 @@ async def test_swap_with_one_adapter_off(
 
     # B comes back on a new address: its sighting moves it there.
     _serve(hosts, NEW_IP_3, MAC_B, MOCA_B, mock_adapter_status)
-    with patch.object(
-        hass.config_entries, "async_update_entry",
-        wraps=hass.config_entries.async_update_entry,
-    ) as mock_update2:
+    with (
+        patch.object(
+            hass.config_entries, "async_update_entry",
+            wraps=hass.config_entries.async_update_entry,
+        ) as mock_update2,
+        patch.object(
+            hass.config_entries, "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload2,
+    ):
         assert (await _sighting(hass, MAC_B, NEW_IP_3))["type"] == FlowResultType.ABORT
+        await _wait_for_reloads(mock_reload2, 1)
         await hass.async_block_till_done()
         await hass.async_block_till_done()
 
