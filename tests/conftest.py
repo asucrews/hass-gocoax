@@ -137,8 +137,10 @@ def host_client_factory():
         hosts["192.0.2.21"] = {"error": GoCoaxConnectionError("dead")}
         hosts["192.0.2.21"] = {"auth": True}
 
-    Unmapped hosts answer with a connection error. Every built client is
-    appended to ``created`` keyed by host, so tests can count probes.
+    A scenario may also carry "password": clients built with another
+    password get a 401 there. Unmapped hosts answer with a connection error.
+    Every built client is appended to ``created`` keyed by host, so tests can
+    count probes.
     """
     hosts: dict[str, dict] = {}
     created: list[str] = []
@@ -150,11 +152,12 @@ def host_client_factory():
             self,
             host: str,
             username: str = "admin",  # noqa: ARG002
-            password: str = "gocoax",  # noqa: ARG002
+            password: str = "gocoax",
             session=None,  # noqa: ARG002, ANN001
             timeout: int = 15,  # noqa: ARG002
         ) -> None:
             self._host = host
+            self._password = password
             created.append(host)
 
         async def _scenario(self) -> dict:
@@ -163,6 +166,11 @@ def host_client_factory():
                 raise GoCoaxConnectionError(
                     f"Cannot connect to goCoax at {self._host}"
                 )
+            if (
+                scenario.get("password") is not None
+                and scenario["password"] != self._password
+            ):
+                raise GoCoaxAuthError("Auth failed")
             if scenario.get("auth"):
                 raise GoCoaxAuthError("Auth failed")
             if "error" in scenario:
