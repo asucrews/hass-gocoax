@@ -1,7 +1,7 @@
 {
   "domain": "gocoax",
   "name": "goCoax MoCA Adapters",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "documentation": "https://github.com/rsnodgrass/hass-gocoax",
   "issue_tracker": "https://github.com/rsnodgrass/hass-gocoax/issues",
   "requirements": [],

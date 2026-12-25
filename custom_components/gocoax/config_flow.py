@@ -31,11 +31,11 @@ from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_PASSWORD,
-    DEFAULT_SCAN_INTERVAL,
     DEFAULT_USERNAME,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
+    effective_interval,
 )
 from .coordinator import GoCoaxCoordinator
 from .follow import followable_host, remember_candidate, usable_ip
@@ -325,9 +325,9 @@ class GoCoaxOptionsFlow(OptionsFlowWithReload):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        current_interval = self.config_entry.options.get(
-            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-        )
+        # Values stored by older versions below the minimum run, and show,
+        # at the minimum; nothing is written until the user saves the form.
+        current_interval = effective_interval(self.config_entry.options)
 
         return self.async_show_form(
             step_id="init",

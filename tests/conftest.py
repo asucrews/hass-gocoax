@@ -97,6 +97,18 @@ def mock_adapter_status() -> AdapterStatus:
     )
 
 
+def _serve_polling_counters(mock_client: MagicMock) -> None:
+    """Give a mocked client the T1 evidence counters with quiet defaults."""
+    mock_client.requests = 0
+    mock_client.session_starts = 0
+    mock_client.session_refreshes = 0
+    mock_client.full_polls = 0
+    mock_client.light_polls = 0
+    mock_client.keep_alive = None
+    mock_client.last_error_kind = None
+    mock_client.last_poll_full = True
+
+
 @pytest.fixture
 def mock_gocoax_client(mock_adapter_status: AdapterStatus) -> Generator[MagicMock]:
     """Mock GoCoaxClient."""
@@ -108,6 +120,7 @@ def mock_gocoax_client(mock_adapter_status: AdapterStatus) -> Generator[MagicMoc
         mock_client.get_status = AsyncMock(return_value=mock_adapter_status)
         mock_client.test_connection = AsyncMock(return_value=True)
         mock_client.close = AsyncMock()
+        _serve_polling_counters(mock_client)
         yield mock_client
 
 
@@ -123,6 +136,7 @@ def mock_coordinator_client(
         mock_client.get_mac_address = AsyncMock(return_value=MOCK_MAC)
         mock_client.get_status = AsyncMock(return_value=mock_adapter_status)
         mock_client.close = AsyncMock()
+        _serve_polling_counters(mock_client)
         yield mock_client
 
 
@@ -160,6 +174,16 @@ def host_client_factory():
             self._host = host
             self._password = password
             created.append(host)
+            # Evidence counters the coordinator reads (D8); the fake counts
+            # one request per client call and never fails for counters.
+            self.requests = 0
+            self.session_starts = 0
+            self.session_refreshes = 0
+            self.full_polls = 0
+            self.light_polls = 0
+            self.keep_alive = None
+            self.last_error_kind = None
+            self.last_poll_full = True
 
         async def _scenario(self) -> dict:
             scenario = hosts.get(self._host)
@@ -179,10 +203,16 @@ def host_client_factory():
             return scenario
 
         async def get_mac_address(self) -> str:
+            self.requests += 1
             scenario = await self._scenario()
             return scenario.get("mac", "")
 
-        async def get_status(self):
+        async def get_status(self, full: bool = True):  # noqa: ARG002
+            self.requests += 1
+            if full:
+                self.full_polls += 1
+            else:
+                self.light_polls += 1
             scenario = await self._scenario()
             if "fetch_error" in scenario:
                 raise scenario["fetch_error"]

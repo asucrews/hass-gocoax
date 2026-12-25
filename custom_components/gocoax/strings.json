@@ -59,7 +59,7 @@
           "scan_interval": "Update interval"
         },
         "data_description": {
-          "scan_interval": "How often to poll the adapter for updates (seconds)"
+          "scan_interval": "How often to poll the adapter for updates in seconds (60 to 3600; saved values below 60 run at 60)"
         }
       }
     }

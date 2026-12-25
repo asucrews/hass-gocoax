@@ -33,9 +33,13 @@ async def adapter_server():
         "initializations": 0,
         "failures": [],
         "invalid_json": False,
+        "invalid_utf8": False,
         "redirect": False,
         "oversized": False,
         "no_csrf": False,
+        # The served adapter data; tests may grow the topology (add nodes
+        # with matching net/fmr entries and widen the local active mask).
+        "fixture": fixture,
     }
     path_to_key = {path: key for key, (path, _shape) in READ_OPERATIONS.items()}
 
@@ -60,6 +64,8 @@ async def adapter_server():
             return web.Response(status=302, headers={"Location": "/evil"})
         if state["invalid_json"]:
             return web.Response(text="invalid private body")
+        if state["invalid_utf8"]:
+            return web.Response(body=b"\xff\xfe not valid utf-8")
         if state["oversized"]:
             return web.Response(body=b"x" * 10000)
         data = json.loads(await request.text())["data"]

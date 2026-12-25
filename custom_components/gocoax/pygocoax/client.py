@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -41,6 +43,47 @@ class _HTTPStatusError(GoCoaxConnectionError):
     def __init__(self, status: int):
         self.status = status
         super().__init__(f"Adapter returned HTTP {status}")
+
+
+# errnos that mean the adapter (or its network path) is not there at all.
+_UNREACHABLE_ERRNOS = {errno.EHOSTUNREACH, errno.ENETUNREACH}
+if hasattr(errno, "EHOSTDOWN"):
+    _UNREACHABLE_ERRNOS.add(errno.EHOSTDOWN)
+
+
+def _connector_kind(error: aiohttp.ClientConnectorError) -> str:
+    """Classify a failed TCP connect without logging addresses."""
+    number = getattr(getattr(error, "os_error", None), "errno", None)
+    if number is None:
+        number = getattr(error, "errno", None)
+    if number == errno.ECONNREFUSED:
+        return "refused"
+    if number in _UNREACHABLE_ERRNOS:
+        return "unreachable"
+    if number == errno.ECONNRESET:
+        return "reset"
+    return "other"
+
+
+def _os_error_kind(error: aiohttp.ClientOSError) -> str:
+    """Classify a mid-request socket error without logging addresses."""
+    if getattr(error, "errno", None) == errno.ECONNRESET:
+        return "reset"
+    return "other"
+
+
+@dataclass
+class _FullCache:
+    """Last full poll's slow reads, bound to the light reads taken with them.
+
+    The key identifies the network the slow reads were taken on, so cached
+    peer and PHY data can never be joined to another adapter's light reads.
+    """
+
+    key: tuple
+    optionals: dict[str, list]
+    net: dict[int, list]
+    fmr: dict[int, list]
 
 
 def validate_operation(operation: str, data: list[int]) -> str:
@@ -113,6 +156,16 @@ class GoCoaxClient:
         self._cookies: dict[str, str] = {}
         self._csrf: str | None = None
         self._lock = asyncio.Lock()
+        # Evidence counters (D8): kept in memory, reset with the client.
+        self.requests = 0
+        self.session_starts = 0
+        self.session_refreshes = 0
+        self.full_polls = 0
+        self.light_polls = 0
+        self.keep_alive: bool | None = None
+        self.last_error_kind: str | None = None
+        self.last_poll_full = True
+        self._full_cache: _FullCache | None = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None:
@@ -175,6 +228,7 @@ class GoCoaxClient:
         session = await self._get_session()
         try:
             async with asyncio.timeout(self._timeout):
+                self.requests += 1
                 async with session.request(
                     method,
                     self._base_url + path,
@@ -182,11 +236,14 @@ class GoCoaxClient:
                     data=payload,
                     allow_redirects=False,
                 ) as response:
+                    self._note_keep_alive(response)
                     if response.status == 401:
+                        self.last_error_kind = "auth"
                         raise GoCoaxAuthError(
                             "Adapter rejected the configured credentials"
                         )
                     if response.status != 200:
+                        self.last_error_kind = f"http_{response.status}"
                         raise _HTTPStatusError(response.status)
                     for name, cookie in response.cookies.items():
                         self._cookies[name] = cookie.value
@@ -196,30 +253,69 @@ class GoCoaxClient:
                     async for chunk in response.content.iter_chunked(65536):
                         size += len(chunk)
                         if size > MAX_RESPONSE_BYTES:
+                            self.last_error_kind = "bad_response"
                             raise GoCoaxParseError(
                                 "Adapter response exceeds size limit"
                             )
                         chunks.append(chunk)
-                    text = b"".join(chunks).decode("utf-8")
+                    try:
+                        text = b"".join(chunks).decode("utf-8")
+                    except UnicodeError:
+                        # A body that isn't UTF-8 is a bad answer, not a
+                        # transport failure: optional reads skip it as a
+                        # parse error, required reads fail the poll as one.
+                        self.last_error_kind = "bad_response"
+                        raise GoCoaxParseError(
+                            "Adapter response is not valid UTF-8"
+                        ) from None
                     if method == "GET":
                         return text
                     try:
                         decoded = json.loads(text)
                         values = decoded["data"]
                         words(values)
+                    except GoCoaxParseError:
+                        self.last_error_kind = "bad_response"
+                        raise
                     except (ValueError, TypeError, KeyError, RecursionError):
+                        self.last_error_kind = "bad_response"
                         raise GoCoaxParseError("Invalid JSON status response") from None
                     return values
+        except _HTTPStatusError:
+            raise
         except TimeoutError:
+            self.last_error_kind = "timeout"
             raise GoCoaxTimeoutError("Adapter request timed out") from None
-        except (aiohttp.ClientError, UnicodeError):
+        except aiohttp.ClientConnectorError as error:
+            self.last_error_kind = _connector_kind(error)
             raise GoCoaxConnectionError("Adapter transport failed") from None
+        except aiohttp.ServerDisconnectedError:
+            self.last_error_kind = "reset"
+            raise GoCoaxConnectionError("Adapter transport failed") from None
+        except aiohttp.ClientOSError as error:
+            self.last_error_kind = _os_error_kind(error)
+            raise GoCoaxConnectionError("Adapter transport failed") from None
+        except aiohttp.ClientError:
+            self.last_error_kind = "other"
+            raise GoCoaxConnectionError("Adapter transport failed") from None
+
+    def _note_keep_alive(self, response: aiohttp.ClientResponse) -> None:
+        """Record whether the last answer allowed the connection to stay open."""
+        version = getattr(response, "version", None)
+        major = getattr(version, "major", 1)
+        minor = getattr(version, "minor", 1)
+        connection = response.headers.get("Connection", "")
+        self.keep_alive = bool(
+            (major == 1 and minor == 1 and connection.lower() != "close") or major > 1
+        )
 
     async def _initialize(self):
         self._cookies.clear()
         self._csrf = None
+        self.session_starts += 1
         await self._exchange("GET", "/devStatus.html")
         if not self._csrf:
+            self.last_error_kind = "bad_response"
             raise GoCoaxConnectionError(
                 "Adapter did not provide the expected CSRF session cookie"
             )
@@ -241,51 +337,115 @@ class GoCoaxClient:
         except _HTTPStatusError as error:
             if error.status not in (400, 403):
                 raise
+            self.session_refreshes += 1
             await self._initialize()
             return await self._exchange("POST", path, values, referer)
 
     async def get_mac_address(self) -> str:
         async with self._lock:
-            local = await self._read("local")
-            node, _, _ = local_nodes(local)
-            return mac_address(await self._read("mac", [node]))
+            self.last_error_kind = None
+            try:
+                local = await self._read("local")
+                node, _, _ = local_nodes(local)
+                return mac_address(await self._read("mac", [node]))
+            except Exception:
+                self._full_cache = None
+                raise
 
-    async def get_status(self) -> AdapterStatus:
+    async def get_status(self, full: bool = True) -> AdapterStatus:
+        """Read the adapter; light polls reuse the cached slow reads.
+
+        A light poll reads local, MAC and packet counters, then builds the
+        status from those plus the cached slow reads. A full poll reads
+        everything, and also runs whenever the cache is empty or the light
+        reads show a changed node set, controller, node ID, link state or
+        MAC. Any failed read drops the cache, so the next poll is full.
+        """
         async with self._lock:
-            responses = {"local": await self._read("local")}
-            node, controller, active = local_nodes(responses["local"])
-            responses["mac"] = await self._read("mac", [node])
-            responses["frames"] = await self._read("frames", [0])
-            optional_lengths = {
-                "moca25": 4,
-                "frequency": 1,
-                "band": 1,
-                "privacy": 1,
-                "enhanced_privacy": 1,
-            }
-            for operation, minimum in optional_lengths.items():
-                try:
-                    values = await self._read(operation)
-                    words(values, minimum)
-                    responses[operation] = values
-                except (GoCoaxConnectionError, GoCoaxParseError):
-                    continue
-            net, fmr = {}, {}
+            self.last_error_kind = None
+            try:
+                status = await self._get_status(full)
+            except GoCoaxParseError:
+                self.last_error_kind = "bad_response"
+                self._full_cache = None
+                raise
+            except Exception:
+                self._full_cache = None
+                raise
+            # A poll that succeeds leaves no kind behind: a skipped optional
+            # or phy read must not color the next failure's verdict.
+            self.last_error_kind = None
+            return status
+
+    async def _get_status(self, full: bool) -> AdapterStatus:
+        responses = {"local": await self._read("local")}
+        node, controller, active = local_nodes(responses["local"])
+        responses["mac"] = await self._read("mac", [node])
+        responses["frames"] = await self._read("frames", [0])
+        address = mac_address(responses["mac"])
+        link_up = bool(words(responses["local"], 13)[5])
+        key = (address, node, controller, tuple(active), link_up)
+        cached = self._full_cache
+        if full or cached is None or cached.key != key:
+            optionals = await self._read_optionals()
+            net, fmr = await self._read_topology(active, controller)
+            self._full_cache = _FullCache(
+                key=key, optionals=optionals, net=net, fmr=fmr
+            )
+            self.full_polls += 1
+            self.last_poll_full = True
+            responses.update(optionals)
+        else:
+            responses.update(cached.optionals)
+            net, fmr = cached.net, cached.fmr
+            self.light_polls += 1
+            self.last_poll_full = False
+        return decode_status(self._host, responses, net, fmr)
+
+    async def _read_optionals(self) -> dict[str, list]:
+        """Read the slow setting registers; skip ones the adapter refuses.
+
+        Only answers that came back (an HTTP status error such as 404, or
+        a parse error) are skipped. A transport failure or a timeout aborts
+        the poll at once, so a dying adapter costs one request, not many.
+        """
+        optionals: dict[str, list] = {}
+        optional_lengths = {
+            "moca25": 4,
+            "frequency": 1,
+            "band": 1,
+            "privacy": 1,
+            "enhanced_privacy": 1,
+        }
+        for operation, minimum in optional_lengths.items():
+            try:
+                values = await self._read(operation)
+                words(values, minimum)
+                optionals[operation] = values
+            except (_HTTPStatusError, GoCoaxParseError):
+                continue
+        return optionals
+
+    async def _read_topology(
+        self, active: list[int], controller: int
+    ) -> tuple[dict[int, list], dict[int, list]]:
+        """Read per-node entries and PHY rates for the active set."""
+        net, fmr = {}, {}
+        for n in active:
+            net[n] = await self._read("node", [n])
+            words(net[n], 5)
+        if controller in net:
+            nc_version = word(net[controller][4]) & 255
             for n in active:
-                net[n] = await self._read("node", [n])
-                words(net[n], 5)
-            if controller in net:
-                nc_version = word(net[controller][4]) & 255
-                for n in active:
-                    node_version = word(net[n][4]) & 255
-                    payload_version = 1 if min(nc_version, node_version) < 0x20 else 2
-                    try:
-                        values = await self._read("phy", [1 << n, payload_version])
-                        words(values, 34)
-                        fmr[n] = values
-                    except (GoCoaxConnectionError, GoCoaxParseError):
-                        continue
-            return decode_status(self._host, responses, net, fmr)
+                node_version = word(net[n][4]) & 255
+                payload_version = 1 if min(nc_version, node_version) < 0x20 else 2
+                try:
+                    values = await self._read("phy", [1 << n, payload_version])
+                    words(values, 34)
+                    fmr[n] = values
+                except (_HTTPStatusError, GoCoaxParseError):
+                    continue
+        return net, fmr
 
     async def test_connection(self) -> bool:
         return bool(await self.get_mac_address())
