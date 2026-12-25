@@ -45,6 +45,7 @@
     },
     "abort": {
       "already_configured": "This goCoax adapter is already configured.",
+      "already_in_progress": "A setup or address check for this goCoax adapter is already in progress.",
       "reauth_successful": "Re-authentication was successful.",
       "unique_id_mismatch": "This address belongs to a different goCoax adapter. Add it as a new integration instead."
     }
@@ -61,6 +62,14 @@
           "scan_interval": "How often to poll the adapter for updates (seconds)"
         }
       }
+    }
+  },
+  "exceptions": {
+    "wrong_adapter": {
+      "message": "A different goCoax adapter answers at {host}. The entry stays unavailable until the right adapter answers there."
+    },
+    "auth_check_move": {
+      "message": "Authentication failed at {host}. Still checking whether the adapter moved to a new address; new credentials are asked after 10 minutes of rejected logins."
     }
   },
   "entity": {

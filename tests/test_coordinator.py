@@ -62,11 +62,11 @@ async def test_coordinator_update_success(
     assert status.moca_version == "2.5"
 
 
-async def test_coordinator_auth_error(
+async def test_coordinator_auth_error_starts_grace(
     hass: HomeAssistant,
     mock_entry,
 ) -> None:
-    """Test coordinator handles auth error."""
+    """A 401 first raises UpdateFailed while the move-check grace runs (D8)."""
     with patch(
         "custom_components.gocoax.coordinator.GoCoaxClient"
     ) as mock_client_class:
@@ -75,6 +75,28 @@ async def test_coordinator_auth_error(
 
         coordinator = GoCoaxCoordinator(hass, mock_entry)
 
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+        assert coordinator.failure_key == "auth_check_move"
+
+
+async def test_coordinator_auth_error_after_grace(
+    hass: HomeAssistant,
+    mock_entry,
+    freezer,
+) -> None:
+    """After 10 min of 401s the next poll raises ConfigEntryAuthFailed (D8)."""
+    with patch(
+        "custom_components.gocoax.coordinator.GoCoaxClient"
+    ) as mock_client_class:
+        mock_client = mock_client_class.return_value
+        mock_client.get_status = AsyncMock(side_effect=GoCoaxAuthError("Auth failed"))
+
+        coordinator = GoCoaxCoordinator(hass, mock_entry)
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+        freezer.tick(10 * 60 + 1)
         with pytest.raises(ConfigEntryAuthFailed):
             await coordinator._async_update_data()
 

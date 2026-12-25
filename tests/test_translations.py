@@ -22,6 +22,15 @@ def test_en_translations_match_strings() -> None:
     assert en == strings
 
 
+def test_setup_abort_reasons_present_in_both_files() -> None:
+    """Ensure the setup abort reasons exist in both locale files."""
+    for path in (STRINGS_PATH, EN_TRANSLATIONS_PATH):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        abort = data["config"]["abort"]
+        for reason in ("already_configured", "already_in_progress"):
+            assert reason in abort, f"Missing config.abort.{reason} in {path.name}"
+
+
 def test_all_entity_translation_keys_present() -> None:
     """Ensure every entity translation_key has a name in translations/en.json."""
     en = json.loads(EN_TRANSLATIONS_PATH.read_text(encoding="utf-8"))

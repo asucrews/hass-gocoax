@@ -98,9 +98,33 @@ After initial setup, you can configure:
 
 ## Changing the adapter's address
 
-If the adapter moves to a new IP address, go to Settings > Devices & services >
-goCoax > ⋮ > Reconfigure and enter the new address (same adapter only; a
-different adapter aborts the flow). Entity IDs keep their names.
+If your adapter gets a new IP address (for example, after a router restart),
+the integration usually follows it on its own. When Home Assistant hears the
+adapter's address announcement on the local network, it notes the new address,
+and checks it with the stored login only after the stored address stops
+working for this adapter: the stored address goes unanswered twice in a row,
+a different adapter answers there, or it rejects the login. Once the adapter
+answers at the new address with the same identity, the entry moves over.
+Nothing is written from the announcement alone: until then, the entry keeps
+polling the old address. This only works on the same network segment, or through a router integration
+in Home Assistant whose device trackers report the adapter's IP and MAC. That
+path runs when those trackers are added: at start or when that integration
+reloads.
+
+A few things to know:
+
+- A device on the local network that pretends to be your adapter while the
+  real one is unreachable would be sent the stored login each time Home
+  Assistant checks that address, which can repeat for up to an hour after an
+  announcement. Use a password for the adapter that you don't use anywhere
+  else.
+- Entries set up with a hostname are left alone. Automatic following only
+  applies to entries with an IP address.
+- If the login stops working, the integration first spends up to 10 minutes
+  checking whether the adapter simply moved before asking for a new password.
+- To move an entry yourself, go to Settings > Devices & services >
+  goCoax > ⋮ > Reconfigure and enter the new address (same adapter only; a
+  different adapter aborts the flow). Entity IDs keep their names.
 
 ## Future Enhancements
 

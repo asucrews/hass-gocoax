@@ -7,6 +7,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DOMAIN as DOMAIN
 from .const import PLATFORMS
@@ -30,6 +31,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoCoaxConfigEntry) -> bo
         await coordinator.async_config_entry_first_refresh()
     except Exception:
         await coordinator.async_shutdown()
+        if coordinator.failure_key in ("wrong_adapter", "auth_check_move"):
+            # No entity or device may attach to the wrong adapter, and a 401
+            # waits out the move-check grace. NotReady (not Error) so setup
+            # retries by itself and discovery reloads the entry.
+            # From None: this replaces the refresh error deliberately.
+            if coordinator.failure_key == "wrong_adapter":
+                message = (
+                    f"A different goCoax adapter answers at {coordinator.host}; "
+                    "not attaching entities"
+                )
+            else:
+                message = (
+                    f"Authentication failed for goCoax at {coordinator.host}; "
+                    "checking whether the adapter moved"
+                )
+            raise ConfigEntryNotReady(
+                message,
+                translation_domain=DOMAIN,
+                translation_key=coordinator.failure_key,
+                # The follow may have moved the entry during this setup.
+                translation_placeholders={"host": coordinator.host},
+            ) from None
         raise
 
     # store coordinator in runtime data
