@@ -261,9 +261,12 @@ class GoCoaxClient:
                     try:
                         text = b"".join(chunks).decode("utf-8")
                     except UnicodeError:
+                        # A body that isn't UTF-8 is a bad answer, not a
+                        # transport failure: optional reads skip it as a
+                        # parse error, required reads fail the poll as one.
                         self.last_error_kind = "bad_response"
-                        raise GoCoaxConnectionError(
-                            "Adapter transport failed"
+                        raise GoCoaxParseError(
+                            "Adapter response is not valid UTF-8"
                         ) from None
                     if method == "GET":
                         return text

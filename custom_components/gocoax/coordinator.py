@@ -56,6 +56,13 @@ LOG = logging.getLogger(__name__)
 # out of hass.data[DOMAIN] so nothing walking the per-entry dict trips on it.
 POLL_LOCK_KEY = f"{DOMAIN}_poll_lock"
 
+# How the outage WARNING words failures where something did answer, so
+# "stopped answering" would be wrong. Every other kind uses that default.
+_OUTAGE_VERBS = {
+    "auth": "rejected the login",
+    "wrong_adapter": "is answered by another adapter",
+}
+
 
 def _backoff_delay(failures: int, answered_wrong: bool, interval_s: int) -> int:
     """Delay before the next poll after consecutive failures, in seconds.
@@ -196,8 +203,9 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                     self._host,
                 )
                 return None
-            if result.mac is not None and format_mac(result.mac) == format_mac(
-                entry.unique_id
+            if (
+                result.mac is not None
+                and format_mac(result.mac) == format_mac(entry.unique_id)
             ):
                 return await self._async_follow_verified(ip)
             if result.auth_failed or result.mac is not None:
@@ -346,10 +354,11 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             hours = (now - self._last_success).total_seconds() / 3600
             requests = self._client.requests - self._requests_at_back
             LOG.warning(
-                "goCoax at %s stopped answering (%s) after %.1f h and %d "
+                "goCoax at %s %s (%s) after %.1f h and %d "
                 "requests since it last answered after an outage or since "
                 "start; next check in %d s",
                 self._host,
+                _OUTAGE_VERBS.get(kind, "stopped answering"),
                 kind,
                 hours,
                 requests,
@@ -439,7 +448,9 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                     f"Too many consecutive timeouts for goCoax at {self._host}"
                 )
             else:
-                failure = UpdateFailed(f"Timeout connecting to goCoax at {self._host}")
+                failure = UpdateFailed(
+                    f"Timeout connecting to goCoax at {self._host}"
+                )
             return await self._async_handle_transient_failure(err, failure)
         except GoCoaxConnectionError as err:
             self._consecutive_errors += 1
@@ -455,7 +466,9 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                     f"Too many consecutive errors for goCoax at {self._host}"
                 )
             else:
-                failure = UpdateFailed(f"Cannot connect to goCoax at {self._host}")
+                failure = UpdateFailed(
+                    f"Cannot connect to goCoax at {self._host}"
+                )
             return await self._async_handle_transient_failure(err, failure)
         except GoCoaxParseError as err:
             self._consecutive_errors += 1
@@ -484,7 +497,9 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 "keeping the entry unavailable",
                 self._host,
             )
-            raise UpdateFailed(f"A different goCoax adapter answers at {self._host}")
+            raise UpdateFailed(
+                f"A different goCoax adapter answers at {self._host}"
+            )
         note_success(self.hass, self._entry.entry_id)
         LOG.debug("Updated goCoax monitoring data successfully")
         return status

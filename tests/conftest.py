@@ -188,7 +188,9 @@ def host_client_factory():
         async def _scenario(self) -> dict:
             scenario = hosts.get(self._host)
             if scenario is None:
-                raise GoCoaxConnectionError(f"Cannot connect to goCoax at {self._host}")
+                raise GoCoaxConnectionError(
+                    f"Cannot connect to goCoax at {self._host}"
+                )
             if (
                 scenario.get("password") is not None
                 and scenario["password"] != self._password
@@ -216,7 +218,9 @@ def host_client_factory():
                 raise scenario["fetch_error"]
             status = scenario.get("status")
             if status is None:
-                raise GoCoaxConnectionError(f"Cannot connect to goCoax at {self._host}")
+                raise GoCoaxConnectionError(
+                    f"Cannot connect to goCoax at {self._host}"
+                )
             return status
 
         async def close(self) -> None:

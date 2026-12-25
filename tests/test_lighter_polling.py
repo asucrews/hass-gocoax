@@ -121,6 +121,46 @@ def mock_entry_status(mock_adapter_status):
     return mock_adapter_status, _entry()
 
 
+async def test_light_polls_do_not_restart_full_clock_but_client_fulls_do(
+    hass: HomeAssistant,
+    mock_entry_status,
+    mock_coordinator_client,
+    freezer,
+) -> None:
+    """Note 2: the 30 min clock restarts on full polls only, whoever asked."""
+    status, entry = mock_entry_status
+    coordinator = _coordinator(hass, entry)
+    mock_client = mock_coordinator_client
+    full_on = {1, 4}
+
+    async def get_status(*args, **kwargs):  # noqa: ARG001
+        calls["n"] += 1
+        # Poll 4 is a client-triggered full (topology change) answering a
+        # light request.
+        mock_client.last_poll_full = calls["n"] in full_on
+        return status
+
+    calls = {"n": 0}
+    mock_client.get_status = AsyncMock(side_effect=get_status)
+
+    await _poll(coordinator)  # t=0, full requested, full answered
+    freezer.tick(10 * 60)
+    await _poll(coordinator)  # t=10, light
+    assert _full_flags(mock_client)[-1] is False
+    freezer.tick(10 * 60)
+    await _poll(coordinator)  # t=20, light
+    assert _full_flags(mock_client)[-1] is False
+    freezer.tick(5 * 60)
+    await _poll(coordinator)  # t=25, light requested, client went full
+    assert _full_flags(mock_client)[-1] is False
+    freezer.tick(10 * 60)
+    await _poll(coordinator)  # t=35, 10 min after the client full: light
+    assert _full_flags(mock_client)[-1] is False
+    freezer.tick(20 * 60)
+    await _poll(coordinator)  # t=55, 30 min after the client full: full
+    assert _full_flags(mock_client)[-1] is True
+
+
 async def test_backoff_dead_adapter(
     hass: HomeAssistant,
     mock_entry_status,
@@ -187,6 +227,7 @@ async def test_backoff_answered_failures_stay_at_interval(
     mock_entry_status,
     mock_coordinator_client,
     freezer,
+    caplog,
 ) -> None:
     """W5: the 401 path retries at 60, 300, 300 and reauths after 10 min."""
     status, entry = mock_entry_status
@@ -202,6 +243,7 @@ async def test_backoff_answered_failures_stay_at_interval(
         raise GoCoaxAuthError("denied")
 
     mock_client.get_status = AsyncMock(side_effect=get_status)
+    caplog.set_level(logging.INFO, logger="custom_components.gocoax.coordinator")
     await _poll(coordinator)
     with pytest.raises(UpdateFailed):
         await _poll(coordinator)
@@ -213,20 +255,41 @@ async def test_backoff_answered_failures_stay_at_interval(
     with pytest.raises(UpdateFailed):
         await _poll(coordinator)
     assert coordinator.update_interval == timedelta(seconds=300)
+    # Note 4: one WARNING for the outage, worded for a login rejection.
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "rejected the login" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "(auth)" in warnings[0].message
+    assert "stopped answering" not in warnings[0].message
 
     freezer.tick(10 * 60 + 1)
     with pytest.raises(ConfigEntryAuthFailed):
         await _poll(coordinator)
 
+    # Recovery after the grace logs one INFO and restores the interval.
+    mock_client.get_status = AsyncMock(return_value=status)
+    await _poll(coordinator)
+    assert coordinator.update_interval == timedelta(seconds=300)
+    infos = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "answers again" in record.message
+    ]
+    assert len(infos) == 1
+
 
 async def test_wrong_adapter_fails_in_same_poll_without_state_change(
-    hass: HomeAssistant, mock_adapter_status, mock_coordinator_client
+    hass: HomeAssistant, mock_adapter_status, mock_coordinator_client, caplog
 ) -> None:
     """W3: another adapter at the address fails the poll; nothing recorded."""
     entry = _entry()
     coordinator = _coordinator(hass, entry)
     mock_client = mock_coordinator_client
     mock_client.get_status = AsyncMock(return_value=mock_adapter_status)
+    caplog.set_level(logging.INFO, logger="custom_components.gocoax.coordinator")
     await coordinator.async_refresh()
     assert coordinator.data is mock_adapter_status
 
@@ -236,6 +299,26 @@ async def test_wrong_adapter_fails_in_same_poll_without_state_change(
     assert coordinator.last_update_success is False
     assert coordinator.failure_key == "wrong_adapter"
     assert coordinator.data is mock_adapter_status
+    # Note 4: the outage line says another adapter answered, once only.
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "is answered by another adapter" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "(wrong_adapter)" in warnings[0].message
+    assert "stopped answering" not in warnings[0].message
+
+    mock_client.get_status = AsyncMock(return_value=mock_adapter_status)
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is True
+    infos = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "answers again" in record.message
+    ]
+    assert len(infos) == 1
 
 
 async def test_entry_without_unique_id_accepts_fresh_status(

@@ -177,6 +177,67 @@ async def test_transport_failure_aborts_poll_and_drops_cache():
     assert client.full_polls == 2
 
 
+@pytest.mark.parametrize("fail_at", [9, 11])
+async def test_transport_failure_on_node_and_first_phy_reads_aborts(fail_at):
+    """Note 1: a transport failure in a node or phy read ends the poll."""
+    script = ScriptedAdapter()
+    client = _scripted_client(script)
+    await client.get_status(full=True)
+    assert client.full_polls == 1
+
+    # Call 9 is the first node read, call 11 the first phy read of a full
+    # poll; a transport failure at either aborts at once, not after the rest.
+    script.fail_on = len(script.calls) + fail_at
+    script.fail_error = GoCoaxConnectionError("Adapter transport failed")
+    with pytest.raises(GoCoaxConnectionError):
+        await client.get_status(full=True)
+    assert len(script.calls) == script.fail_on
+    assert client._full_cache is None  # noqa: SLF001 - cache is the point
+
+    script.fail_on = None
+    await client.get_status(full=False)
+    assert client.last_poll_full is True
+    assert client.full_polls == 2
+
+
+async def test_non_utf8_body_skipped_in_optional_but_fails_required():
+    """Note 3: a body that isn't UTF-8 is a parse error, not a dead adapter."""
+    script = ScriptedAdapter()
+    real_read = script.read
+
+    async def read(operation, data=None):
+        if operation == "band":
+            raise GoCoaxParseError("Adapter response is not valid UTF-8")
+        return await real_read(operation, data)
+
+    client = GoCoaxClient(HOST)
+    client._read = read  # noqa: SLF001 - scripted transport
+    status = await client.get_status(full=True)
+    assert status.frequency_band is None
+    assert status.peer_count == 1
+
+    async def read_frames(operation, data=None):
+        if operation == "frames":
+            raise GoCoaxParseError("Adapter response is not valid UTF-8")
+        return await real_read(operation, data)
+
+    client2 = _scripted_client(script)
+    client2._read = read_frames  # noqa: SLF001 - scripted transport
+    with pytest.raises(GoCoaxParseError):
+        await client2.get_status(full=True)
+    assert client2.last_error_kind == "bad_response"
+
+
+async def test_non_utf8_body_against_a_server_is_parse_error(adapter_server):
+    """Note 3, end to end: an undecodable answer maps to bad_response."""
+    host, state = adapter_server
+    state["invalid_utf8"] = True
+    async with GoCoaxClient(host) as client:
+        with pytest.raises(GoCoaxParseError):
+            await client.get_status()
+        assert client.last_error_kind == "bad_response"
+
+
 async def test_http_status_on_optional_read_still_skips_it():
     """W4: an HTTP answer such as 404 on a slow read skips just that read."""
     script = ScriptedAdapter()
