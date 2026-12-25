@@ -21,9 +21,13 @@ from custom_components.gocoax.const import DOMAIN
 from custom_components.gocoax.follow import (
     followable_host,
     get_follow_state,
+    remember_candidate,
     usable_ip,
 )
-from custom_components.gocoax.pygocoax.exceptions import GoCoaxConnectionError
+from custom_components.gocoax.pygocoax.exceptions import (
+    GoCoaxAuthError,
+    GoCoaxConnectionError,
+)
 
 # Documentation-range addresses and locally administered MACs (D15).
 OLD_HOST = "192.0.2.21"
@@ -108,6 +112,12 @@ def test_usable_ip() -> None:
     assert not usable_ip("169.254.1.1")
     assert not usable_ip("224.0.0.1")
     assert not usable_ip("0.0.0.0")
+    assert not usable_ip("0.0.0.1")
+    assert not usable_ip("0.255.255.255")
+    assert not usable_ip("192.0.0.1")
+    assert not usable_ip("192.0.0.170")
+    assert not usable_ip("198.18.0.1")
+    assert not usable_ip("198.19.255.254")
     assert not usable_ip("255.255.255.255")
     assert not usable_ip("fd00::1")
     assert not usable_ip("192.0.2.21:80")
@@ -671,3 +681,247 @@ async def test_manifest_registers_dhcp() -> None:
         ).read_text()
     )
     assert {"registered_devices": True} in manifest["dhcp"]
+
+
+async def test_dhcp_unusable_claims_reach_no_candidate_or_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """Unusable claims are dropped by the DHCP step itself, not just downstream (N1)."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    created.clear()
+
+    with patch(
+        "custom_components.gocoax.config_flow.remember_candidate",
+        wraps=remember_candidate,
+    ) as mock_remember:
+        for ip in ("100.64.0.1", "169.254.9.9", "8.8.8.8"):
+            result = await _dhcp_flow(hass, MAC_A, ip)
+            assert result["type"] == FlowResultType.ABORT
+        await hass.async_block_till_done()
+        assert mock_remember.call_count == 0
+
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+
+    # Even after the stored host fails, nothing is probed and nothing moves.
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert created == []
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_remember_candidate_refuses_unusable_addresses(
+    hass: HomeAssistant,
+) -> None:
+    """remember_candidate is a second guard behind async_step_dhcp (N3)."""
+    entry = _entry()
+    for ip in (
+        "100.64.0.1",
+        "169.254.9.9",
+        "8.8.8.8",
+        "0.1.2.3",
+        "192.0.0.1",
+        "198.18.0.1",
+        "gocoax-lan",
+        "",
+    ):
+        remember_candidate(hass, entry, ip)
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+    remember_candidate(hass, entry, NEW_HOST)
+    assert NEW_HOST in get_follow_state(hass, entry.entry_id).candidates
+
+
+async def test_follow_fetch_failure_reloads_once(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A verified move whose fetch fails still reloads exactly once (N4)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    hosts[NEW_HOST] = {"mac": MAC_A, "fetch_error": _conn_error()}
+    hosts[OLD_HOST] = {"error": _conn_error()}
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+    assert mock_reload.await_count == 1
+    assert _reauth_flows(hass, entry) == []
+
+    # No loop: the reloaded setup polls the new host, fails, and schedules
+    # nothing new, because the stored host is never its own candidate.
+    from custom_components.gocoax.coordinator import GoCoaxCoordinator
+
+    follow_up = GoCoaxCoordinator(hass, entry)
+    try:
+        await follow_up.async_refresh()
+    finally:
+        await follow_up.async_shutdown()
+    await hass.async_block_till_done()
+    assert mock_reload.await_count == 1
+    assert _reauth_flows(hass, entry) == []
+
+
+async def test_follow_fetch_401_no_early_reauth(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A 401 on the post-write fetch stays an UpdateFailed; no reauth yet (N4)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    hosts[NEW_HOST] = {"mac": MAC_A, "fetch_error": GoCoaxAuthError("Auth failed")}
+    hosts[OLD_HOST] = {"error": _conn_error()}
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert mock_reload.await_count == 1
+    # The reloaded setup sees the 401 inside the grace: still no reauth.
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+    assert _reauth_flows(hass, entry) == []
+
+
+async def test_follow_at_setup_fetch_failure_no_extra_reload(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A setup-time follow whose fetch fails retries without another reload (N4)."""
+    hosts, _created = host_client_factory
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    hosts[NEW_HOST] = {"mac": MAC_A, "fetch_error": _conn_error()}
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+    assert mock_reload.await_count == 1
+    assert _reauth_flows(hass, entry) == []
+
+    # The adapter recovers; the next reload completes the same setup.
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert entry.runtime_data.data.mac_address == MAC_A
+
+
+async def test_follow_fetch_wrong_adapter_records_nothing(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """Probe says MAC_A but the fetch serves another adapter: no data lands (M13)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    ent_reg = er.async_get(hass)
+    entity_id = ent_reg.async_get_entity_id(
+        "sensor", DOMAIN, f"{MAC_A}_moca_version"
+    )
+    assert entity_id is not None
+
+    intruder_moca = "9.9-intruder-adapter"
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": dataclasses.replace(
+            _status(mock_adapter_status, MAC_B, NEW_HOST),
+            moca_version=intruder_moca,
+        ),
+    }
+    hosts[OLD_HOST] = {"error": _conn_error()}
+
+    seen: list = []
+
+    def _collect(event):
+        new_state = event.data.get("new_state")
+        if new_state is not None:
+            seen.append((event.data["entity_id"], new_state.state))
+
+    hass.bus.async_listen("state_changed", _collect)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
+
+    # The probe-sanctioned host write happened, but the intruder's data did not.
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.runtime_data.data.mac_address == MAC_A
+    assert (entity_id, intruder_moca) not in seen
+    assert mock_reload.await_count == 0
+
+
+async def test_follow_at_setup_fetch_wrong_adapter_no_entities(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """Setup follow whose fetch serves another adapter attaches nothing (M13)."""
+    hosts, _created = host_client_factory
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": dataclasses.replace(
+            _status(mock_adapter_status, MAC_B, NEW_HOST),
+            moca_version="9.9-intruder-adapter",
+        ),
+    }
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+    assert entry.reason is not None and "different goCoax adapter" in entry.reason
+    assert dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id) == []
+    assert er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id) == []

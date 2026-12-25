@@ -138,9 +138,10 @@ def host_client_factory():
         hosts["192.0.2.21"] = {"auth": True}
 
     A scenario may also carry "password": clients built with another
-    password get a 401 there. Unmapped hosts answer with a connection error.
-    Every built client is appended to ``created`` keyed by host, so tests can
-    count probes.
+    password get a 401 there. "fetch_error" fails only get_status, so a
+    probe can succeed while the following fetch fails. Unmapped hosts
+    answer with a connection error. Every built client is appended to
+    ``created`` keyed by host, so tests can count probes.
     """
     hosts: dict[str, dict] = {}
     created: list[str] = []
@@ -183,6 +184,8 @@ def host_client_factory():
 
         async def get_status(self):
             scenario = await self._scenario()
+            if "fetch_error" in scenario:
+                raise scenario["fetch_error"]
             status = scenario.get("status")
             if status is None:
                 raise GoCoaxConnectionError(

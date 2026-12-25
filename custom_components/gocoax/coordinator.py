@@ -166,7 +166,23 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
         self._host = ip
         self.failure_key = None
         LOG.info("goCoax adapter moved from %s to %s; following it", old_host, ip)
-        status = await self._client.get_status()
+        try:
+            status = await self._client.get_status()
+        except Exception as err:
+            # The entry already points at the verified address. Reload once
+            # so the device settles on the new address instead of keeping
+            # the old name and URL; the error stays an UpdateFailed (even for
+            # a 401, the credentials were proven seconds ago) so polling
+            # goes on and no reauth starts early.
+            LOG.warning(
+                "Follow-up fetch at %s failed; reloading to settle there",
+                ip,
+            )
+            if entry.state is ConfigEntryState.LOADED:
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+            raise UpdateFailed(
+                f"Cannot fetch data from goCoax at {ip} after following it there"
+            ) from err
         if not self._adapter_identity_ok(status):
             self.failure_key = "wrong_adapter"
             raise UpdateFailed(f"A different goCoax adapter answers at {ip}")
