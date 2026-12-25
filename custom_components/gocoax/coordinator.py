@@ -7,13 +7,14 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from aiohttp import DummyCookieJar
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_SCAN_INTERVAL,
@@ -22,10 +23,24 @@ from .const import (
     DEFAULT_USERNAME,
     DOMAIN,
 )
+from .follow import (
+    HOLD_DEAD,
+    HOLD_WRONG,
+    async_probe_mac,
+    candidate_hosts,
+    drop_candidate,
+    followable_host,
+    get_follow_state,
+    grace_expired,
+    hold_candidate,
+    note_stored_failure,
+    note_success,
+)
 from .pygocoax import AdapterStatus, GoCoaxClient
 from .pygocoax.exceptions import (
     GoCoaxAuthError,
     GoCoaxConnectionError,
+    GoCoaxParseError,
     GoCoaxTimeoutError,
 )
 
@@ -96,34 +111,116 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             return True
         return format_mac(status.mac_address) == format_mac(unique_id)
 
+    async def _async_try_follow(self) -> AdapterStatus | None:
+        """Try remembered candidates; follow the first this adapter answers on.
+
+        Returns the fresh status after moving the entry, or None when no
+        candidate verified. Probing happens only after the stored host failed
+        (D4); writing happens only after a MAC check (D1).
+        """
+        entry = self._entry
+        if entry.unique_id is None:
+            return None
+        if not followable_host(entry.data.get(CONF_HOST)):
+            return None
+        candidates = candidate_hosts(self.hass, entry)
+        if not candidates:
+            return None
+        for ip in candidates:
+            result = await async_probe_mac(
+                self.hass, ip, self._username, self._password
+            )
+            if (
+                result.mac is not None
+                and format_mac(result.mac) == format_mac(entry.unique_id)
+            ):
+                return await self._async_follow_verified(ip)
+            if result.auth_failed or result.mac is not None:
+                # A wrong device or a rejected login: keep credentials away
+                # for 10 min and forget the candidate (D7).
+                hold_candidate(self.hass, entry.entry_id, ip, HOLD_WRONG)
+                drop_candidate(self.hass, entry.entry_id, ip)
+            else:
+                # No answer (still booting?): retry after 60 s (D7).
+                hold_candidate(self.hass, entry.entry_id, ip, HOLD_DEAD)
+        return None
+
+    async def _async_follow_verified(self, ip: str) -> AdapterStatus:
+        """Move the entry to an address this adapter answered on (D10)."""
+        entry = self._entry
+        old_host = self._host
+        new_data = {**entry.data, CONF_HOST: ip}
+        if entry.title == f"goCoax ({old_host})":
+            self.hass.config_entries.async_update_entry(
+                entry, data=new_data, title=f"goCoax ({ip})"
+            )
+        else:
+            self.hass.config_entries.async_update_entry(entry, data=new_data)
+        await self._client.close()
+        self._client = GoCoaxClient(
+            host=ip,
+            username=self._username,
+            password=self._password,
+            session=self._session,
+        )
+        self._host = ip
+        self.failure_key = None
+        LOG.info("goCoax adapter moved from %s to %s; following it", old_host, ip)
+        status = await self._client.get_status()
+        if not self._adapter_identity_ok(status):
+            self.failure_key = "wrong_adapter"
+            raise UpdateFailed(f"A different goCoax adapter answers at {ip}")
+        note_success(self.hass, entry.entry_id)
+        if entry.state is ConfigEntryState.LOADED:
+            # One reload so the device name and configuration URL show the
+            # new address, as after Reconfigure.
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return status
+
+    async def _async_handle_auth_failure(self, err: GoCoaxAuthError) -> AdapterStatus:
+        """Handle a 401: try candidates first, reauth only after the grace."""
+        entry = self._entry
+        state = get_follow_state(self.hass, entry.entry_id)
+        if state.auth_fail_since is None:
+            state.auth_fail_since = dt_util.utcnow()
+        note_stored_failure(self.hass, entry.entry_id)
+        followed = await self._async_try_follow()
+        if followed is not None:
+            return followed
+        if grace_expired(self.hass, entry.entry_id, dt_util.utcnow()):
+            raise ConfigEntryAuthFailed(
+                f"Authentication failed for goCoax adapter at {self._host}"
+            ) from err
+        # Stay silent a while: a swap answers 401 until candidates verify.
+        self.failure_key = "auth_check_move"
+        LOG.warning(
+            "Authentication failed for goCoax at %s; checking whether the "
+            "adapter moved before asking for new credentials",
+            self._host,
+        )
+        raise UpdateFailed(
+            f"Authentication failed for goCoax at {self._host}; "
+            "checking whether the adapter moved"
+        ) from err
+
+    async def _async_handle_transient_failure(
+        self, err: Exception, failure: UpdateFailed
+    ) -> AdapterStatus:
+        """Handle a connection, timeout or parse error; follow after 2 in a row."""
+        note = note_stored_failure(self.hass, self._entry.entry_id)
+        if note >= 2:
+            followed = await self._async_try_follow()
+            if followed is not None:
+                return followed
+        raise failure from err
+
     async def _async_update_data(self) -> AdapterStatus:
         """Fetch data from goCoax adapter."""
         try:
             status = await self._client.get_status()
-            self._consecutive_errors = 0
-            self.failure_key = None
-            if not self._adapter_identity_ok(status):
-                # Another adapter answers here: keep the last good data so
-                # nothing from the wrong adapter is ever recorded.
-                self.failure_key = "wrong_adapter"
-                LOG.warning(
-                    "A different goCoax adapter answers at %s; "
-                    "keeping the entry unavailable",
-                    self._host,
-                )
-                raise UpdateFailed(
-                    f"A different goCoax adapter answers at {self._host}"
-                )
-            LOG.debug("Updated goCoax monitoring data successfully")
-            return status
-
         except GoCoaxAuthError as err:
             self._consecutive_errors += 1
-            LOG.error("Authentication failed for goCoax at %s", self._host)
-            raise ConfigEntryAuthFailed(
-                f"Authentication failed for goCoax adapter at {self._host}"
-            ) from err
-
+            return await self._async_handle_auth_failure(err)
         except GoCoaxTimeoutError as err:
             self._consecutive_errors += 1
             LOG.warning(
@@ -133,11 +230,14 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 self._max_consecutive_errors,
             )
             if self._consecutive_errors >= self._max_consecutive_errors:
-                raise UpdateFailed(
+                failure: UpdateFailed = UpdateFailed(
                     f"Too many consecutive timeouts for goCoax at {self._host}"
-                ) from err
-            raise UpdateFailed(f"Timeout connecting to goCoax at {self._host}") from err
-
+                )
+            else:
+                failure = UpdateFailed(
+                    f"Timeout connecting to goCoax at {self._host}"
+                )
+            return await self._async_handle_transient_failure(err, failure)
         except GoCoaxConnectionError as err:
             self._consecutive_errors += 1
             LOG.warning(
@@ -148,15 +248,47 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 self._max_consecutive_errors,
             )
             if self._consecutive_errors >= self._max_consecutive_errors:
-                raise UpdateFailed(
+                failure = UpdateFailed(
                     f"Too many consecutive errors for goCoax at {self._host}"
-                ) from err
-            raise UpdateFailed(f"Cannot connect to goCoax at {self._host}") from err
-
+                )
+            else:
+                failure = UpdateFailed(
+                    f"Cannot connect to goCoax at {self._host}"
+                )
+            return await self._async_handle_transient_failure(err, failure)
+        except GoCoaxParseError as err:
+            self._consecutive_errors += 1
+            LOG.error("Unexpected monitoring error; response details withheld")
+            return await self._async_handle_transient_failure(
+                err, UpdateFailed("Unexpected monitoring error")
+            )
         except Exception as err:
             self._consecutive_errors += 1
             LOG.error("Unexpected monitoring error; response details withheld")
             raise UpdateFailed("Unexpected monitoring error") from err
+
+        self._consecutive_errors = 0
+        self.failure_key = None
+        if not self._adapter_identity_ok(status):
+            # Another adapter answers here: keep the last good data so
+            # nothing from the wrong adapter is ever recorded. One mismatch
+            # already qualifies the stored host as failed (D4).
+            note_stored_failure(self.hass, self._entry.entry_id)
+            followed = await self._async_try_follow()
+            if followed is not None:
+                return followed
+            self.failure_key = "wrong_adapter"
+            LOG.warning(
+                "A different goCoax adapter answers at %s; "
+                "keeping the entry unavailable",
+                self._host,
+            )
+            raise UpdateFailed(
+                f"A different goCoax adapter answers at {self._host}"
+            )
+        note_success(self.hass, self._entry.entry_id)
+        LOG.debug("Updated goCoax monitoring data successfully")
+        return status
 
     async def async_shutdown(self) -> None:
         """Shutdown the coordinator."""

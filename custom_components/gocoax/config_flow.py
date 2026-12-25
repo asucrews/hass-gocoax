@@ -9,6 +9,7 @@ import voluptuous as vol
 from aiohttp import DummyCookieJar
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
@@ -16,6 +17,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
@@ -24,6 +26,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from .const import (
     CONF_SCAN_INTERVAL,
@@ -34,6 +37,8 @@ from .const import (
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
+from .coordinator import GoCoaxCoordinator
+from .follow import followable_host, remember_candidate, usable_ip
 from .pygocoax import GoCoaxClient
 from .pygocoax.exceptions import (
     GoCoaxAuthError,
@@ -62,6 +67,43 @@ class GoCoaxConfigFlow(ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(_config_entry: ConfigEntry) -> GoCoaxOptionsFlow:
         """Get the options flow for this handler."""
         return GoCoaxOptionsFlow()
+
+    async def async_step_dhcp(
+        self, discovery_info: DhcpServiceInfo
+    ) -> ConfigFlowResult:
+        """Handle DHCP discovery: remember the address, never write it (D3).
+
+        The flow never probes and never writes; it hands the candidate to the
+        coordinator, which follows it only after this entry's adapter answers
+        there with this entry's MAC (D1). Unchanged addresses and unknown
+        adapters abort without any network request.
+        """
+        mac = format_mac(discovery_info.macaddress)
+        await self.async_set_unique_id(mac)
+        for entry in self._async_current_entries(include_ignore=False):
+            if (
+                entry.unique_id is None
+                or format_mac(entry.unique_id) != mac
+                or entry.disabled_by is not None
+            ):
+                continue
+            stored_host = entry.data.get(CONF_HOST)
+            if (
+                followable_host(stored_host)
+                and usable_ip(discovery_info.ip)
+                and discovery_info.ip != stored_host
+            ):
+                remember_candidate(self.hass, entry, discovery_info.ip)
+                if entry.state is ConfigEntryState.LOADED and isinstance(
+                    entry.runtime_data, GoCoaxCoordinator
+                ):
+                    await entry.runtime_data.async_request_refresh()
+                elif entry.state is ConfigEntryState.SETUP_ERROR:
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        # Without updates: reloads a SETUP_RETRY entry (which is evidently
+        # online), aborts when already configured, and writes nothing.
+        self._abort_if_unique_id_configured()
+        return self.async_abort(reason="already_configured")
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None

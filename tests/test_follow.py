@@ -1,0 +1,649 @@
+"""Address following: DHCP hints, verified moves, holds and the 401 grace."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from homeassistant import config_entries
+from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.gocoax.const import DOMAIN
+from custom_components.gocoax.follow import (
+    followable_host,
+    get_follow_state,
+    usable_ip,
+)
+from custom_components.gocoax.pygocoax.exceptions import GoCoaxConnectionError
+
+# Documentation-range addresses and locally administered MACs (D15).
+OLD_HOST = "192.0.2.21"
+NEW_HOST = "198.51.100.21"
+NEW_HOST_2 = "198.51.100.22"
+DEAD_HOST = "192.0.2.22"
+MAC_A = "02:00:00:00:00:0a"
+MAC_B = "02:00:00:00:00:0b"
+PEER_MAC = "02:00:00:00:00:0c"
+
+
+def _conn_error() -> GoCoaxConnectionError:
+    return GoCoaxConnectionError("dead")
+
+
+def _entry(
+    host: str = OLD_HOST, mac: str = MAC_A, title: str | None = None
+) -> MockConfigEntry:
+    return MockConfigEntry(
+        version=1,
+        minor_version=1,
+        domain=DOMAIN,
+        title=title if title is not None else f"goCoax ({host})",
+        data={
+            CONF_HOST: host,
+            CONF_USERNAME: "admin",
+            CONF_PASSWORD: "gocoax",
+        },
+        source=config_entries.SOURCE_USER,
+        unique_id=mac,
+    )
+
+
+def _status(mock_adapter_status, mac: str, host: str):
+    return dataclasses.replace(
+        mock_adapter_status, mac_address=mac, ip_address=host
+    )
+
+
+async def _dhcp_flow(hass: HomeAssistant, mac: str, ip: str):
+    """Start a DHCP discovery flow for a MAC given without colons."""
+    return await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_DHCP},
+        data=DhcpServiceInfo(
+            ip=ip, hostname="", macaddress=mac.replace(":", "")
+        ),
+    )
+
+
+async def _setup_served_entry(hass, hosts, entry, mock_adapter_status):
+    """Serve the entry's adapter at its stored host and set the entry up."""
+    hosts[entry.data[CONF_HOST]] = {
+        "mac": entry.unique_id,
+        "status": _status(
+            mock_adapter_status, entry.unique_id, entry.data[CONF_HOST]
+        ),
+    }
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def _reauth_flows(hass: HomeAssistant, entry) -> list:
+    return [
+        flow
+        for flow in hass.config_entries.flow.async_progress()
+        if flow["context"].get("source") == config_entries.SOURCE_REAUTH
+        and flow["context"].get("entry_id") == entry.entry_id
+    ]
+
+
+def test_usable_ip() -> None:
+    """Only private, non-special IPv4 literals may receive credentials (D5)."""
+    assert usable_ip("192.0.2.21")
+    assert usable_ip("198.51.100.21")
+    assert usable_ip("10.0.0.5")
+    assert not usable_ip("100.64.0.1")
+    assert not usable_ip("8.8.8.8")
+    assert not usable_ip("127.0.0.1")
+    assert not usable_ip("169.254.1.1")
+    assert not usable_ip("224.0.0.1")
+    assert not usable_ip("0.0.0.0")
+    assert not usable_ip("255.255.255.255")
+    assert not usable_ip("fd00::1")
+    assert not usable_ip("192.0.2.21:80")
+    assert not usable_ip("gocoax-lan")
+    assert not usable_ip("")
+
+
+def test_followable_host() -> None:
+    """Only bare IPv4 literals are ever rewritten (D6)."""
+    assert followable_host("192.0.2.21")
+    assert not followable_host("gocoax-lan")
+    assert not followable_host("192.0.2.21:80")
+    assert not followable_host("fd00::1")
+    assert not followable_host("")
+    assert not followable_host(None)
+
+
+async def test_dhcp_unchanged_ip_aborts_without_probes(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """The normal sighting at each start aborts, probes nothing, writes nothing."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    before = dict(entry.data)
+    created.clear()
+
+    result = await _dhcp_flow(hass, MAC_A, OLD_HOST)
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert dict(entry.data) == before
+    assert created == []
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+
+
+async def test_dhcp_unknown_mac_aborts_without_entry_or_form(
+    hass: HomeAssistant, host_client_factory
+) -> None:
+    """A sighting no entry matches aborts without creating anything."""
+    _hosts, created = host_client_factory
+
+    result = await _dhcp_flow(hass, PEER_MAC, NEW_HOST)
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert hass.config_entries.async_entries(DOMAIN) == []
+    assert created == []
+
+
+async def test_dhcp_mac_matches_without_colons(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A MAC given without colons matches the colon form (fact 4).
+
+    HA lowercases the sighting before the flow runs, so only the lowercase
+    no-colon form is exercised here; format_mac handles any case.
+    """
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_DHCP},
+        data=DhcpServiceInfo(
+            ip=NEW_HOST, hostname="", macaddress=MAC_A.replace(":", "")
+        ),
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert NEW_HOST in get_follow_state(hass, entry.entry_id).candidates
+
+
+async def test_dhcp_second_flow_aborts_in_progress(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A second flow for the same MAC aborts while the first is open."""
+    from custom_components.gocoax.coordinator import GoCoaxCoordinator
+
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    release = asyncio.Event()
+
+    async def _blocked_refresh(*_args, **_kwargs):
+        await release.wait()
+
+    with patch.object(
+        GoCoaxCoordinator, "async_request_refresh", side_effect=_blocked_refresh
+    ):
+        first = hass.async_create_task(_dhcp_flow(hass, MAC_A, NEW_HOST))
+        for _ in range(1000):
+            await asyncio.sleep(0.001)
+            if [
+                flow
+                for flow in hass.config_entries.flow.async_progress()
+                if flow.get("handler") == DOMAIN
+            ]:
+                break
+        second = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+        assert second["type"] == FlowResultType.ABORT
+        assert second["reason"] == "already_in_progress"
+        release.set()
+        first_result = await first
+
+    await hass.async_block_till_done()
+    assert first_result["type"] == FlowResultType.ABORT
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_dhcp_hostname_entry_and_unusable_ip_remember_nothing(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """Hostname entries never follow, and 100.64.0.1 is not a usable candidate."""
+    hosts, created = host_client_factory
+    hosts["gocoax-lan"] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, "gocoax-lan"),
+    }
+    entry = _entry(host="gocoax-lan")
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    created.clear()
+
+    result = await _dhcp_flow(hass, MAC_A, "100.64.0.1")
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+    assert "100.64.0.1" not in created
+    assert entry.data[CONF_HOST] == "gocoax-lan"
+
+
+async def test_follow_while_running_after_two_failures(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """DHCP claim + 2 failing polls moves the entry with exactly 1 reload."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    created.clear()
+
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with patch.object(
+        hass.config_entries,
+        "async_reload",
+        wraps=hass.config_entries.async_reload,
+    ) as mock_reload:
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.title == f"goCoax ({NEW_HOST})"
+    assert mock_reload.await_count == 1
+    assert NEW_HOST in created
+    ent_reg = er.async_get(hass)
+    entity_id = ent_reg.async_get_entity_id(
+        "sensor", DOMAIN, f"{MAC_A}_moca_version"
+    )
+    assert entity_id is not None
+    assert hass.states.get(entity_id).state == "2.5"
+
+
+async def test_one_failing_poll_probes_nothing(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A single connection failure never contacts a candidate (guard)."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+    created.clear()
+
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert NEW_HOST not in created
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_healthy_stored_host_never_probed(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """While the adapter answers at home, a claim elsewhere gets no probe."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    created.clear()
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert NEW_HOST not in created
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_follow_at_setup_dead_host(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A SETUP_RETRY entry is reloaded and follows in the same setup attempt."""
+    hosts, created = host_client_factory
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.title == f"goCoax ({NEW_HOST})"
+    assert entry.runtime_data.data.mac_address == MAC_A
+    ent_reg = er.async_get(hass)
+    entity_id = ent_reg.async_get_entity_id(
+        "sensor", DOMAIN, f"{MAC_A}_moca_version"
+    )
+    assert hass.states.get(entity_id).state == "2.5"
+
+
+async def test_follow_at_setup_wrong_adapter(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """The stored host answers another MAC; the entry follows its own adapter."""
+    hosts, _created = host_client_factory
+    hosts[OLD_HOST] = {
+        "mac": MAC_B,
+        "status": _status(mock_adapter_status, MAC_B, OLD_HOST),
+    }
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert entry.data[CONF_HOST] == NEW_HOST
+    # Nothing from the wrong adapter was ever recorded.
+    assert entry.runtime_data.data.mac_address == MAC_A
+    assert entry.runtime_data.data.moca_version == "2.5"
+
+
+async def test_follow_at_setup_titles_and_identity(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """The default title follows; a custom title and every identity stay."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(
+        hass, hosts, _entry(title="My MoCA Link"), mock_adapter_status
+    )
+
+    def _identity_snapshot(entry):
+        dev_reg = dr.async_get(hass)
+        device = dev_reg.async_get_device_by_identifier(
+            ("gocoax", MAC_A), entry.entry_id
+        )
+        ent_reg = er.async_get(hass)
+        pairs = sorted(
+            (ent.entity_id, ent.unique_id)
+            for ent in er.async_entries_for_device(ent_reg, device.id)
+        )
+        return device, pairs
+
+    device_before, pairs_before = _identity_snapshot(entry)
+
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.title == "My MoCA Link"
+    device_after, pairs_after = _identity_snapshot(entry)
+    assert device_after.id == device_before.id
+    assert pairs_after == pairs_before
+    assert device_after.identifiers == {("gocoax", MAC_A)}
+    assert ("mac", MAC_A) in device_after.connections
+    assert device_after.name == f"goCoax {NEW_HOST}"
+
+
+async def test_follow_at_setup_from_setup_error(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """A SETUP_ERROR entry (401 after the grace) is reloaded and follows."""
+    hosts, _created = host_client_factory
+    hosts[OLD_HOST] = {"auth": True}
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    freezer.tick(10 * 60 + 1)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert entry.data[CONF_HOST] == NEW_HOST
+
+
+async def test_dead_candidate_held_then_retried(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """A dead candidate is held 60 s: no re-probe inside, a new one after."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    await _dhcp_flow(hass, MAC_A, DEAD_HOST)
+    await hass.async_block_till_done()
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    created.clear()
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert DEAD_HOST not in created
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert created.count(DEAD_HOST) == 1
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert created.count(DEAD_HOST) == 1
+
+    freezer.tick(61)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert created.count(DEAD_HOST) == 2
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_wrong_and_unauthorized_candidates_dropped(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """Another MAC or a 401 drops the candidate and holds it for 10 min."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    hosts[NEW_HOST] = {
+        "mac": MAC_B,
+        "status": _status(mock_adapter_status, MAC_B, NEW_HOST),
+    }
+    hosts[NEW_HOST_2] = {"auth": True}
+
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await _dhcp_flow(hass, MAC_A, NEW_HOST_2)
+    await hass.async_block_till_done()
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    created.clear()
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert NEW_HOST not in created
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert created.count(NEW_HOST) == 1
+    assert created.count(NEW_HOST_2) == 1
+    assert entry.data[CONF_HOST] == OLD_HOST
+    from custom_components.gocoax.follow import candidate_hosts
+
+    assert candidate_hosts(hass, entry) == []
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert created.count(NEW_HOST) == 1
+    assert created.count(NEW_HOST_2) == 1
+
+
+async def test_candidate_expires_after_an_hour(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """A candidate older than an hour is never contacted."""
+    hosts, created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    freezer.tick(3601)
+    hosts[OLD_HOST] = {"error": _conn_error()}
+    created.clear()
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert NEW_HOST not in created
+    assert entry.data[CONF_HOST] == OLD_HOST
+
+
+async def test_grace_no_candidate_no_reauth(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A 401 with no candidate raises UpdateFailed; polling goes on, no reauth."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    hosts[OLD_HOST] = {"auth": True}
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert entry.runtime_data.failure_key == "auth_check_move"
+    assert _reauth_flows(hass, entry) == []
+    # Last good data is kept and the entry stays pollable.
+    assert entry.runtime_data.data.mac_address == MAC_A
+    ent_reg = er.async_get(hass)
+    entity_id = ent_reg.async_get_entity_id(
+        "sensor", DOMAIN, f"{MAC_A}_moca_version"
+    )
+    assert hass.states.get(entity_id).state == "unavailable"
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert _reauth_flows(hass, entry) == []
+
+
+async def test_grace_expiry_starts_reauth(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, freezer
+) -> None:
+    """After 10 min of 401s the next poll asks for reauth."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    hosts[OLD_HOST] = {"auth": True}
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert _reauth_flows(hass, entry) == []
+
+    freezer.tick(10 * 60 + 1)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert len(_reauth_flows(hass, entry)) == 1
+
+
+async def test_grace_follow_no_reauth(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A 401 with a verifiable candidate follows instead of asking reauth."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    hosts[OLD_HOST] = {"auth": True}
+    hosts[NEW_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, NEW_HOST),
+    }
+
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == NEW_HOST
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert _reauth_flows(hass, entry) == []
+
+
+async def test_success_resets_grace(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A good poll clears the 401 timer."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+
+    hosts[OLD_HOST] = {"auth": True}
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert get_follow_state(hass, entry.entry_id).auth_fail_since is not None
+
+    hosts[OLD_HOST] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, OLD_HOST),
+    }
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    state = get_follow_state(hass, entry.entry_id)
+    assert state.auth_fail_since is None
+    assert state.stored_failures == 0
+
+
+async def test_manifest_registers_dhcp() -> None:
+    """The manifest opts this domain into DHCP discovery for known devices."""
+    manifest = json.loads(
+        (
+            Path(__file__).resolve().parent.parent
+            / "custom_components"
+            / "gocoax"
+            / "manifest.json"
+        ).read_text()
+    )
+    assert {"registered_devices": True} in manifest["dhcp"]

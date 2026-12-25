@@ -403,13 +403,21 @@ async def test_reauth_recovers_setup_error_entry(
     hass: HomeAssistant,
     mock_gocoax_client,
     mock_coordinator_client,
+    freezer,
 ) -> None:
     """A successful reauth brings a SETUP_ERROR entry back to LOADED."""
     entry = _reauth_entry()
     entry.add_to_hass(hass)
     _serve_adapter_mac(mock_coordinator_client, REAUTH_MAC)
     mock_coordinator_client.get_status.side_effect = GoCoaxAuthError("Auth failed")
-    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    # The first 401 only starts the move-check grace (D8): still retrying.
+    assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+    # Still failing after the grace: the entry goes to SETUP_ERROR.
+    freezer.tick(10 * 60 + 1)
+    await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
 
@@ -420,9 +428,16 @@ async def test_reauth_recovers_setup_error_entry(
         "async_reload",
         wraps=hass.config_entries.async_reload,
     ) as mock_reload:
-        result = await _start_reauth(hass, entry)
+        # The 401 started a reauth flow by itself; finish that one.
+        flows = [
+            flow
+            for flow in hass.config_entries.flow.async_progress()
+            if flow["context"].get("source") == config_entries.SOURCE_REAUTH
+            and flow["context"].get("entry_id") == entry.entry_id
+        ]
+        assert len(flows) == 1
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
+            flows[0]["flow_id"],
             {CONF_USERNAME: MOCK_USERNAME, CONF_PASSWORD: "fixed-secret"},
         )
         await hass.async_block_till_done()

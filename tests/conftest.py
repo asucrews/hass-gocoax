@@ -13,6 +13,10 @@ from custom_components.gocoax.pygocoax import (
     EthernetPackets,
     PacketStats,
 )
+from custom_components.gocoax.pygocoax.exceptions import (
+    GoCoaxAuthError,
+    GoCoaxConnectionError,
+)
 
 MOCK_HOST = "192.168.1.100"
 MOCK_USERNAME = "admin"
@@ -45,6 +49,10 @@ def mocked_http_sessions():
         ),
         patch(
             "custom_components.gocoax.coordinator.async_create_clientsession",
+            side_effect=create,
+        ),
+        patch(
+            "custom_components.gocoax.follow.async_create_clientsession",
             side_effect=create,
         ),
     ):
@@ -116,3 +124,75 @@ def mock_coordinator_client(
         mock_client.get_status = AsyncMock(return_value=mock_adapter_status)
         mock_client.close = AsyncMock()
         yield mock_client
+
+
+@pytest.fixture
+def host_client_factory():
+    """Host-keyed fake clients for address-follow tests (D15 data only).
+
+    Yields (hosts, created). Map a host to a scenario, then read or change
+    the map mid-test to simulate moves::
+
+        hosts["192.0.2.21"] = {"mac": "02:00:00:00:00:01", "status": status}
+        hosts["192.0.2.21"] = {"error": GoCoaxConnectionError("dead")}
+        hosts["192.0.2.21"] = {"auth": True}
+
+    Unmapped hosts answer with a connection error. Every built client is
+    appended to ``created`` keyed by host, so tests can count probes.
+    """
+    hosts: dict[str, dict] = {}
+    created: list[str] = []
+
+    class HostFakeClient:
+        """Fake GoCoaxClient whose answers depend on the requested host."""
+
+        def __init__(
+            self,
+            host: str,
+            username: str = "admin",  # noqa: ARG002
+            password: str = "gocoax",  # noqa: ARG002
+            session=None,  # noqa: ARG002, ANN001
+            timeout: int = 15,  # noqa: ARG002
+        ) -> None:
+            self._host = host
+            created.append(host)
+
+        async def _scenario(self) -> dict:
+            scenario = hosts.get(self._host)
+            if scenario is None:
+                raise GoCoaxConnectionError(
+                    f"Cannot connect to goCoax at {self._host}"
+                )
+            if scenario.get("auth"):
+                raise GoCoaxAuthError("Auth failed")
+            if "error" in scenario:
+                raise scenario["error"]
+            return scenario
+
+        async def get_mac_address(self) -> str:
+            scenario = await self._scenario()
+            return scenario.get("mac", "")
+
+        async def get_status(self):
+            scenario = await self._scenario()
+            status = scenario.get("status")
+            if status is None:
+                raise GoCoaxConnectionError(
+                    f"Cannot connect to goCoax at {self._host}"
+                )
+            return status
+
+        async def close(self) -> None:
+            return None
+
+    with (
+        patch(
+            "custom_components.gocoax.follow.GoCoaxClient",
+            HostFakeClient,
+        ),
+        patch(
+            "custom_components.gocoax.coordinator.GoCoaxClient",
+            HostFakeClient,
+        ),
+    ):
+        yield hosts, created

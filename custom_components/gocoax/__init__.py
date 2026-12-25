@@ -31,15 +31,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoCoaxConfigEntry) -> bo
         await coordinator.async_config_entry_first_refresh()
     except Exception:
         await coordinator.async_shutdown()
-        if coordinator.failure_key == "wrong_adapter":
-            # No entity or device may attach to the wrong adapter. NotReady
-            # (not Error) so setup retries by itself and discovery reloads it.
+        if coordinator.failure_key in ("wrong_adapter", "auth_check_move"):
+            # No entity or device may attach to the wrong adapter, and a 401
+            # waits out the move-check grace. NotReady (not Error) so setup
+            # retries by itself and discovery reloads the entry.
             # From None: this replaces the refresh error deliberately.
+            if coordinator.failure_key == "wrong_adapter":
+                message = (
+                    f"A different goCoax adapter answers at {host}; "
+                    "not attaching entities"
+                )
+            else:
+                message = (
+                    f"Authentication failed for goCoax at {host}; checking "
+                    "whether the adapter moved"
+                )
             raise ConfigEntryNotReady(
-                f"A different goCoax adapter answers at {host}; "
-                "not attaching entities",
+                message,
                 translation_domain=DOMAIN,
-                translation_key="wrong_adapter",
+                translation_key=coordinator.failure_key,
                 translation_placeholders={"host": host},
             ) from None
         raise
