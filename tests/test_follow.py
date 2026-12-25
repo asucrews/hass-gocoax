@@ -17,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.gocoax import follow as follow_module
 from custom_components.gocoax.const import DOMAIN
 from custom_components.gocoax.follow import (
     followable_host,
@@ -668,6 +669,177 @@ async def test_success_resets_grace(
     state = get_follow_state(hass, entry.entry_id)
     assert state.auth_fail_since is None
     assert state.stored_failures == 0
+
+
+def _setup_move_scenario(hass, hosts, entry, mock_adapter_status, new_host):
+    """Serve the entry's adapter at a new address and kill the stored one."""
+    hosts[new_host] = {
+        "mac": entry.unique_id,
+        "status": _status(mock_adapter_status, entry.unique_id, new_host),
+    }
+    hosts[entry.data[CONF_HOST]] = {"error": _conn_error()}
+
+
+async def test_follow_abandoned_when_entry_reconfigured_during_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
+) -> None:
+    """A host change mid-probe is left alone: no write, no reload (A1)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    other_new = "198.51.100.23"
+    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+    hosts[other_new] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, other_new),
+    }
+
+    real_probe = follow_module.async_probe_mac
+
+    async def _probe_then_reconfigure(hass, host, username, password):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_HOST: other_new}
+        )
+        return await real_probe(hass, host, username, password)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with (
+        patch(
+            "custom_components.gocoax.coordinator.async_probe_mac",
+            side_effect=_probe_then_reconfigure,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
+    ):
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == other_new
+    assert mock_reload.await_count == 0
+    assert "UnknownEntry" not in caplog.text
+    assert "Unexpected error fetching" not in caplog.text
+
+
+async def test_follow_abandoned_when_entry_renamed_to_hostname_during_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
+) -> None:
+    """A hostname change mid-probe is left alone: no write, no reload (A1)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+
+    real_probe = follow_module.async_probe_mac
+
+    async def _probe_then_rename(hass, host, username, password):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_HOST: "gocoax-lan"}
+        )
+        return await real_probe(hass, host, username, password)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with (
+        patch(
+            "custom_components.gocoax.coordinator.async_probe_mac",
+            side_effect=_probe_then_rename,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
+    ):
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+    assert entry.data[CONF_HOST] == "gocoax-lan"
+    assert mock_reload.await_count == 0
+    assert "UnknownEntry" not in caplog.text
+    assert "Unexpected error fetching" not in caplog.text
+
+
+async def test_follow_abandoned_before_hold_when_entry_changes_during_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A change mid-probe records no hold or drop for the new config (A1)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+    # The candidate serves another adapter: only hold/drop are at stake.
+    hosts[NEW_HOST] = {
+        "mac": MAC_B,
+        "status": _status(mock_adapter_status, MAC_B, NEW_HOST),
+    }
+
+    real_probe = follow_module.async_probe_mac
+
+    async def _probe_then_reconfigure(hass, host, username, password):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_HOST: "gocoax-lan"}
+        )
+        return await real_probe(hass, host, username, password)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    with patch(
+        "custom_components.gocoax.coordinator.async_probe_mac",
+        side_effect=_probe_then_reconfigure,
+    ):
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+    state = get_follow_state(hass, entry.entry_id)
+    assert NEW_HOST in state.candidates
+    assert NEW_HOST not in state.hold
+    assert entry.data[CONF_HOST] == "gocoax-lan"
+
+
+async def test_follow_abandoned_when_entry_removed_during_probe(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status, caplog
+) -> None:
+    """A removal mid-probe writes and schedules nothing, with no traceback (A1)."""
+    hosts, _created = host_client_factory
+    entry = await _setup_served_entry(hass, hosts, _entry(), mock_adapter_status)
+    _setup_move_scenario(hass, hosts, entry, mock_adapter_status, NEW_HOST)
+
+    real_probe = follow_module.async_probe_mac
+
+    async def _probe_then_remove(hass, host, username, password):
+        await hass.config_entries.async_remove(entry.entry_id)
+        return await real_probe(hass, host, username, password)
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+    assert result["type"] == FlowResultType.ABORT
+
+    coordinator = entry.runtime_data
+    with (
+        patch(
+            "custom_components.gocoax.coordinator.async_probe_mac",
+            side_effect=_probe_then_remove,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
+    ):
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+    assert hass.config_entries.async_get_entry(entry.entry_id) is None
+    assert mock_reload.await_count == 0
+    assert "UnknownEntry" not in caplog.text
+    assert "Unexpected error fetching" not in caplog.text
 
 
 async def test_manifest_registers_dhcp() -> None:

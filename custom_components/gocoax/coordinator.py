@@ -111,6 +111,21 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             return True
         return format_mac(status.mac_address) == format_mac(unique_id)
 
+    def _follow_target_current(self, entry: ConfigEntry) -> bool:
+        """Whether the entry still holds what this coordinator polls with (A1).
+
+        A Reconfigure or reauth, or the entry's removal, during a probe must
+        not be overwritten by this poll: the follow is abandoned instead.
+        """
+        if self.hass.config_entries.async_get_entry(entry.entry_id) is not entry:
+            return False
+        data = entry.data
+        return (
+            data.get(CONF_HOST) == self._host
+            and data.get(CONF_USERNAME, DEFAULT_USERNAME) == self._username
+            and data.get(CONF_PASSWORD, DEFAULT_PASSWORD) == self._password
+        )
+
     async def _async_try_follow(self) -> AdapterStatus | None:
         """Try remembered candidates; follow the first this adapter answers on.
 
@@ -130,6 +145,12 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             result = await async_probe_mac(
                 self.hass, ip, self._username, self._password
             )
+            if not self._follow_target_current(entry):
+                LOG.debug(
+                    "Entry for %s changed during the probe; abandoning the follow",
+                    self._host,
+                )
+                return None
             if (
                 result.mac is not None
                 and format_mac(result.mac) == format_mac(entry.unique_id)
@@ -145,9 +166,19 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
                 hold_candidate(self.hass, entry.entry_id, ip, HOLD_DEAD)
         return None
 
-    async def _async_follow_verified(self, ip: str) -> AdapterStatus:
-        """Move the entry to an address this adapter answered on (D10)."""
+    async def _async_follow_verified(self, ip: str) -> AdapterStatus | None:
+        """Move the entry to an address this adapter answered on (D10).
+
+        Returns None without writing anything when the entry changed or
+        vanished while the probe ran (A1).
+        """
         entry = self._entry
+        if not self._follow_target_current(entry):
+            LOG.debug(
+                "Entry for %s changed during the probe; abandoning the follow",
+                self._host,
+            )
+            return None
         old_host = self._host
         new_data = {**entry.data, CONF_HOST: ip}
         if entry.title == f"goCoax ({old_host})":
