@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from unittest.mock import AsyncMock, patch
 
 import voluptuous as vol
@@ -18,6 +19,17 @@ from custom_components.gocoax.pygocoax.exceptions import (
 )
 
 from .conftest import MOCK_HOST, MOCK_MAC, MOCK_PASSWORD, MOCK_USERNAME
+
+
+def _serve_adapter_mac(mock_coordinator_client, mac: str) -> None:
+    """Make the coordinator mock answer as the adapter with the given MAC.
+
+    Arrange-only: entries set up below must be answered by their own adapter
+    now that the coordinator checks the MAC on every poll (D9).
+    """
+    mock_coordinator_client.get_status.return_value = dataclasses.replace(
+        mock_coordinator_client.get_status.return_value, mac_address=mac
+    )
 
 
 async def test_user_flow_success(
@@ -201,10 +213,12 @@ def _options_entry(options: dict) -> MockConfigEntry:
 
 async def test_options_flow_changed_option_reloads_once(
     hass: HomeAssistant,
+    mock_coordinator_client,
 ) -> None:
     """A changed option schedules exactly one reload and uses no update listener."""
     entry = _options_entry({"scan_interval": 30})
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, OPT_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.update_listeners == []
@@ -230,10 +244,12 @@ async def test_options_flow_changed_option_reloads_once(
 
 async def test_options_flow_unchanged_option_no_reload(
     hass: HomeAssistant,
+    mock_coordinator_client,
 ) -> None:
     """Submitting unchanged options schedules no reload."""
     entry = _options_entry({"scan_interval": 60})
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, OPT_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.update_listeners == []
@@ -301,6 +317,7 @@ async def test_reauth_success_updates_data_and_reloads_once(
     mock_gocoax_client.get_mac_address.return_value = REAUTH_MAC
     entry = _reauth_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, REAUTH_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.update_listeners == []
@@ -334,6 +351,7 @@ async def test_reauth_different_adapter_aborts_mismatch(
     mock_gocoax_client.get_mac_address.return_value = OTHER_MAC
     entry = _reauth_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, REAUTH_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     before = dict(entry.data)
@@ -364,6 +382,7 @@ async def test_reauth_invalid_auth_shows_form_error(
     """Invalid credentials during reauth show a form error and write nothing."""
     entry = _reauth_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, REAUTH_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     before = dict(entry.data)
@@ -388,6 +407,7 @@ async def test_reauth_recovers_setup_error_entry(
     """A successful reauth brings a SETUP_ERROR entry back to LOADED."""
     entry = _reauth_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, REAUTH_MAC)
     mock_coordinator_client.get_status.side_effect = GoCoaxAuthError("Auth failed")
     assert not await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -464,6 +484,7 @@ async def test_reconfigure_new_host_reloads_once(
     mock_gocoax_client.get_mac_address.return_value = RECONFIG_MAC
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.update_listeners == []
@@ -503,6 +524,7 @@ async def test_reconfigure_same_values_no_reload(
     mock_gocoax_client.get_mac_address.return_value = RECONFIG_MAC
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
@@ -537,6 +559,7 @@ async def test_reconfigure_different_adapter_aborts_mismatch(
     mock_gocoax_client.get_mac_address.return_value = OTHER_MAC
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     before = (dict(entry.data), entry.title, entry.unique_id)
@@ -571,6 +594,7 @@ async def test_reconfigure_cannot_connect_shows_form_error(
     """An unreachable address shows a form error and writes nothing."""
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     before = dict(entry.data)
@@ -601,6 +625,7 @@ async def test_reconfigure_invalid_auth_shows_form_error(
     """Wrong credentials show a form error and write nothing."""
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     before = dict(entry.data)
@@ -630,6 +655,7 @@ async def test_reconfigure_new_password_replaces_stored(
     mock_gocoax_client.get_mac_address.return_value = RECONFIG_MAC
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
@@ -658,6 +684,7 @@ async def test_reconfigure_form_hides_stored_password(
     stored = "stored-secret-pw"
     entry = _reconfigure_entry(password=stored)
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
@@ -683,6 +710,7 @@ async def test_reconfigure_keeps_custom_title(
     mock_gocoax_client.get_mac_address.return_value = RECONFIG_MAC
     entry = _reconfigure_entry(title="My MoCA Link")
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
@@ -818,6 +846,7 @@ async def test_reconfigure_error_keeps_typed_values(
     """After an error the form keeps the typed host and username, never a password."""
     entry = _reconfigure_entry()
     entry.add_to_hass(hass)
+    _serve_adapter_mac(mock_coordinator_client, RECONFIG_MAC)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     before = dict(entry.data)

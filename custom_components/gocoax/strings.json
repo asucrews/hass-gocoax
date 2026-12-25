@@ -63,6 +63,11 @@
       }
     }
   },
+  "exceptions": {
+    "wrong_adapter": {
+      "message": "A different goCoax adapter answers at {host}. The entry keeps its old address and stays unavailable until the right adapter answers there."
+    }
+  },
   "entity": {
     "sensor": {
       "moca_version": {

@@ -12,6 +12,7 @@ from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -71,6 +72,10 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
 
         self._consecutive_errors = 0
         self._max_consecutive_errors = 5
+        # Why the last refresh failed ("wrong_adapter" when another adapter
+        # answers at the stored address). Read by async_setup_entry to pick
+        # the translated setup error; UpdateFailed text is lost on 2025.8.
+        self.failure_key: str | None = None
 
     @property
     def host(self) -> str:
@@ -84,11 +89,31 @@ class GoCoaxCoordinator(DataUpdateCoordinator[AdapterStatus]):
             return self.data.mac_address
         return None
 
+    def _adapter_identity_ok(self, status: AdapterStatus) -> bool:
+        """Return True when the answering adapter is this entry's adapter."""
+        unique_id = self._entry.unique_id
+        if unique_id is None:
+            return True
+        return format_mac(status.mac_address) == format_mac(unique_id)
+
     async def _async_update_data(self) -> AdapterStatus:
         """Fetch data from goCoax adapter."""
         try:
             status = await self._client.get_status()
             self._consecutive_errors = 0
+            self.failure_key = None
+            if not self._adapter_identity_ok(status):
+                # Another adapter answers here: keep the last good data so
+                # nothing from the wrong adapter is ever recorded.
+                self.failure_key = "wrong_adapter"
+                LOG.warning(
+                    "A different goCoax adapter answers at %s; "
+                    "keeping the entry unavailable",
+                    self._host,
+                )
+                raise UpdateFailed(
+                    f"A different goCoax adapter answers at {self._host}"
+                )
             LOG.debug("Updated goCoax monitoring data successfully")
             return status
 
