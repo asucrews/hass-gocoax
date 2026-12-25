@@ -244,6 +244,30 @@ async def test_dhcp_hostname_entry_and_unusable_ip_remember_nothing(
     assert entry.data[CONF_HOST] == "gocoax-lan"
 
 
+async def test_dhcp_hostname_entry_never_rewritten(
+    hass: HomeAssistant, host_client_factory, mock_adapter_status
+) -> None:
+    """A hostname entry keeps DNS handling: a usable claim is not remembered."""
+    hosts, created = host_client_factory
+    hosts["gocoax-lan"] = {
+        "mac": MAC_A,
+        "status": _status(mock_adapter_status, MAC_A, "gocoax-lan"),
+    }
+    entry = _entry(host="gocoax-lan")
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    created.clear()
+
+    result = await _dhcp_flow(hass, MAC_A, NEW_HOST)
+    await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.ABORT
+    assert get_follow_state(hass, entry.entry_id).candidates == {}
+    assert NEW_HOST not in created
+    assert entry.data[CONF_HOST] == "gocoax-lan"
+
+
 async def test_follow_while_running_after_two_failures(
     hass: HomeAssistant, host_client_factory, mock_adapter_status
 ) -> None:
